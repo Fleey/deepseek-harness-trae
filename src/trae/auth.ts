@@ -86,7 +86,7 @@ function sessionFromToken(token: string, expiryHint?: unknown): TraeSession {
 }
 
 /** Find the token object inside whatever envelope the gateway wrapped it in. */
-function unwrap(body: unknown): { token?: string; expiry?: unknown; error?: string } {
+function unwrap(body: unknown): { token?: string; expiry?: unknown; error?: string; code?: string } {
   if (!isObject(body)) return { error: 'response is not a JSON object' }
   const meta = isObject(body.ResponseMetadata) ? body.ResponseMetadata : undefined
   const metaError = meta && isObject(meta.Error) ? meta.Error : undefined
@@ -100,7 +100,42 @@ function unwrap(body: unknown): { token?: string; expiry?: unknown; error?: stri
   }
   const message = pick(metaError ?? body, ['Message', 'message', 'msg', 'error', 'Error'])
   const code = pick(metaError ?? body, ['Code', 'code'])
-  return { error: [code, typeof message === 'string' ? message : JSON.stringify(body).slice(0, 300)].filter(Boolean).join(': ') }
+  return {
+    error: [code, typeof message === 'string' ? message : JSON.stringify(body).slice(0, 300)].filter(Boolean).join(': '),
+    ...typeof code === 'string' || typeof code === 'number' ? { code: String(code) } : {},
+  }
+}
+
+/**
+ * Exchange answers that say "this deployment does not take this token" and
+ * nothing more. Measured on api.enterprise.trae.cn: `30021 网络异常` comes back
+ * (HTTP 200) alike for a PAT minted by a privately deployed console and for a
+ * made-up string, so it points at the host at least as much as at the token —
+ * the one thing it never means is "expired".
+ */
+export const FOREIGN_TOKEN_CODES: ReadonlySet<string> = new Set(['30021'])
+
+/**
+ * What a failed exchange tells the user, and whether it reads as a credential
+ * problem. Always names the host that answered: on a private deployment the
+ * built-in host is the usual culprit, and an error that only talks about the
+ * PAT sends people to the wrong field.
+ */
+export function exchangeFailure(host: string, status: number, detail: string, code?: string): { message: string; auth: boolean } {
+  const head = `Trae：个人访问令牌兑换失败（HTTP ${status}）${detail ? `：${detail}` : ''}。`
+  if (code !== undefined && FOREIGN_TOKEN_CODES.has(code)) {
+    return {
+      auth: false,
+      message: `${head}当前请求 ${host}，它不受理这个令牌：多半是令牌签发自另一个部署——私有化部署请在 设置 → 模型 → Trae 里填写部署地址；不是的话再检查 PAT 本身。`,
+    }
+  }
+  const auth = status === 401 || status === 403 || /token|auth|expire|invalid|unauthor/i.test(detail)
+  return {
+    auth,
+    message: auth
+      ? `${head}请确认 PAT 正确且未过期（当前请求 ${host}）。`
+      : `${head}当前请求 ${host}；若这是私有化部署，请在 设置 → 模型 → Trae 里填写部署地址。`,
+  }
 }
 
 export interface TraeAuthOptions {
@@ -177,12 +212,8 @@ export class TraeAuth {
     const found = unwrap(body)
     if (!res.ok || !found.token) {
       const detail = found.error ?? text.slice(0, 300)
-      const auth = res.status === 401 || res.status === 403 || /token|auth|expire|invalid|unauthor/i.test(detail)
-      throw new LlmError(
-        `Trae：个人访问令牌兑换失败（HTTP ${res.status}）${detail ? `：${detail}` : ''}。请确认 PAT 正确且未过期。`,
-        auth ? 'AUTH' : httpCode(res.status, detail),
-        { status: res.status },
-      )
+      const failure = exchangeFailure(this.opts.host, res.status, detail, found.code)
+      throw new LlmError(failure.message, failure.auth ? 'AUTH' : httpCode(res.status, detail), { status: res.status })
     }
     return sessionFromToken(found.token, found.expiry)
   }

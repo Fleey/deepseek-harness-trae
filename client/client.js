@@ -9,7 +9,9 @@
  *
  * The card edits the host plugin's volatile config fields through the settings
  * service, writes the Trae PAT to the credential store (never into config),
- * and shows whether Trae accepts it and which models it serves — the same
+ * sets a private deployment's addresses through the host's own route (they
+ * reload the plugin, which the settings service does not do), and shows
+ * whether Trae accepts it and which models it serves — the same
  * models the composer's model picker offers — plus the remaining quota.
  *
  * The remaining quota also shows as a small chip next to the composer's model
@@ -91,6 +93,31 @@ window.__ModuleLoader__.load({
      * POST with `action: 'create'` mints a link.
      */
     const SHARE_ROUTE = '/api/dsh-trae2api/share'
+    /**
+     * Host route for the deployment's addresses (DEPLOYMENT_ROUTE in
+     * src/index.ts): GET reads them, POST `{host?, consoleHost?}` saves them
+     * through the profile and reloads the host plugin.
+     */
+    const DEPLOYMENT_ROUTE = '/api/dsh-trae2api/deployment'
+    /** The deployment fields the card edits, in the order it shows them. */
+    const DEPLOYMENT_FIELDS = ['host', 'consoleHost']
+    /** How often, and how far apart, a save reads the reloaded plugin back. */
+    const DEPLOYMENT_READBACK = { attempts: 8, intervalMs: 500 }
+    /**
+     * A typed address the way the host half stores it (`normalizeOrigin` in
+     * src/trae/deployment.ts): `https://` when no scheme is given, no trailing
+     * slash, `''` for empty; undefined when it is no http(s) address.
+     */
+    function normalizeOrigin(text) {
+      const trimmed = String(text ?? '').trim()
+      if (!trimmed) return ''
+      const withScheme = /^[a-z][a-z0-9+.-]*:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`
+      let url
+      try { url = new URL(withScheme) } catch { return undefined }
+      if (url.protocol !== 'https:' && url.protocol !== 'http:') return undefined
+      if (!url.hostname || url.search || url.hash || url.username || url.password) return undefined
+      return `${url.origin}${url.pathname}`.replace(/\/+$/, '')
+    }
     /** This plugin's own entry in the session's View tab row (ids + share links). */
     const TAB_ID = 'trae-session'
     /** How long the chip says "copied" after a click. */
@@ -144,7 +171,7 @@ window.__ModuleLoader__.load({
       quotaEnterprise: '你是企业版账号，填一下控制台账号就能看到额度。',
       quotaEnterpriseHint: '企业版的额度记在公司账户下（租户 {tenant}），Trae 给 IDE 的那个接口查不到，只有企业控制台知道。在下面填一次登录控制台用的邮箱和密码就好。',
       console: '企业控制台账号',
-      consoleHint: '就是你登录 console.enterprise.trae.cn 用的那个账号。密码只存在 dsh 的凭据库里，不会写进配置文件。用 SSO 登录的公司暂时用不了这个。',
+      consoleHint: '就是你登录企业控制台（公网企业版是 console.enterprise.trae.cn）用的那个账号。密码只存在 dsh 的凭据库里，不会写进配置文件。用 SSO 登录的公司暂时用不了这个。',
       consoleEmail: '邮箱',
       consolePassword: '密码',
       consoleSet: '已保存',
@@ -157,6 +184,16 @@ window.__ModuleLoader__.load({
       collapsedReady: '已连接 · {n} 个模型',
       collapsedQuota: '剩余 {percent}',
       consoleCollapse: '收起',
+      deployment: '部署地址',
+      deploymentSaas: '公网企业版',
+      deploymentPrivate: '私有化部署',
+      deploymentHost: '接口地址',
+      deploymentHostHint: '公网企业版留空即可。私有化部署填你们自己的地址，就是 Trae 客户端 storage.json 里的 iCubeHostInfo.apiHost。保存后插件会重载，用新地址重新兑换令牌、拉模型列表。',
+      deploymentConsole: '控制台地址',
+      deploymentConsoleHint: '额度和账号信息从这里读。留空：私有化部署跟随上面的接口地址，公网企业版用 console.enterprise.trae.cn。和接口地址不同时才需要填（iCubeHostInfo.consoleHost）。',
+      deploymentInvalid: '不是一个 http(s) 地址',
+      deploymentSaveFailed: '部署地址没保存上：',
+      deploymentReadOnly: '这个 dsh 不能从界面改部署地址，只能手改 profile 的 cordis.patch.yml（- id: trae2api / config: { host: … }）。',
       quotaModels: '按模型用量（{n}）',
       quotaNoneHint: '查了 {source}，这个账号名下没有任何额度包。如果你在 Trae 官网能看到额度，说明接口对不上，欢迎把这行反馈回来。',
       quotaUnknown: 'Trae 返回了无法识别的额度格式。原始响应如下，可用于反馈：',
@@ -290,7 +327,7 @@ window.__ModuleLoader__.load({
       quotaEnterprise: 'This is an enterprise account — add the console login below to see your quota.',
       quotaEnterpriseHint: 'Your quota is metered on the company account (tenant {tenant}), which the IDE-facing API cannot see; only the enterprise console knows it. Just add the e-mail and password you sign in to the console with.',
       console: 'Enterprise console account',
-      consoleHint: 'The account you sign in to console.enterprise.trae.cn with. The password is kept in dsh\'s credential store, never in a config file. SSO-only companies cannot use this yet.',
+      consoleHint: 'The account you sign in to the enterprise console with (console.enterprise.trae.cn on the public edition). The password is kept in dsh\'s credential store, never in a config file. SSO-only companies cannot use this yet.',
       consoleEmail: 'E-mail',
       consolePassword: 'Password',
       consoleSet: 'Saved',
@@ -303,6 +340,16 @@ window.__ModuleLoader__.load({
       collapsedReady: 'Connected · {n} models',
       collapsedQuota: '{percent} left',
       consoleCollapse: 'Collapse',
+      deployment: 'Deployment',
+      deploymentSaas: 'Public enterprise',
+      deploymentPrivate: 'Private deployment',
+      deploymentHost: 'API host',
+      deploymentHostHint: 'Leave empty for the public enterprise edition. A private deployment fills in its own address: iCubeHostInfo.apiHost in the Trae client\'s storage.json. Saving reloads the plugin, which exchanges the token and fetches the models again on the new host.',
+      deploymentConsole: 'Console host',
+      deploymentConsoleHint: 'Quota and account details are read here. Empty: a private deployment follows the API host above, the public edition uses console.enterprise.trae.cn. Only needed when it differs from the API host (iCubeHostInfo.consoleHost).',
+      deploymentInvalid: 'Not an http(s) address',
+      deploymentSaveFailed: 'Deployment not saved: ',
+      deploymentReadOnly: 'This dsh cannot change the deployment from here; edit the profile\'s cordis.patch.yml instead (- id: trae2api / config: { host: … }).',
       quotaModels: 'Usage by model ({n})',
       quotaNoneHint: 'Asked {source}: this account has no quota packs at all. If the Trae site does show quota for you, the plugin is asking the wrong place — worth reporting.',
       quotaUnknown: 'Trae answered in a quota format this plugin does not recognise. The raw answer, for a bug report:',
@@ -605,6 +652,18 @@ window.__ModuleLoader__.load({
         this.consoleEmailCredential = { ref: '', configured: false, writable: true }
         /** Last credential-write failure, shown under the fields. */
         this.credentialError = ''
+        /**
+         * The deployment's addresses as the host serves them (`phase: 'ready'`
+         * once read). Not settings-form fields: the form only writes volatile
+         * ones, and these reload the plugin, so they go through the host's own
+         * route and are staged here instead.
+         */
+        this.deployment = { phase: 'idle' }
+        /** Typed, unsaved deployment text, by field. */
+        this.deploymentDrafts = new Map()
+        this.deploymentSaving = false
+        /** Why the last deployment save did not land (e.g. a higher layer pins the row). */
+        this.deploymentError = ''
         this.status = { phase: 'idle', models: [], message: '' }
         this.statusGeneration = 0
         this.form = new P.SettingsFormModel(
@@ -619,11 +678,19 @@ window.__ModuleLoader__.load({
         this.store = this.form.bind(() => this.projection())
         this.unsubscribe = scope.subscribe(() => { void this.readCredential() })
         void this.readCredential()
+        void this.readDeployment()
       }
 
       projection() {
+        const shell = this.form.shell()
+        const deployment = this.deploymentView()
         return {
-          ...this.form.shell(),
+          ...shell,
+          // One Save covers both: the form's fields and the deployment drafts.
+          dirty: Boolean(shell.dirty) || deployment.dirty,
+          invalid: Boolean(shell.invalid) || deployment.invalid,
+          saving: Boolean(shell.saving) || this.deploymentSaving,
+          deployment,
           token: this.form.field(TOKEN_FIELD),
           tokenConfigured: this.credential.configured,
           tokenWritable: this.credential.writable,
@@ -723,6 +790,148 @@ window.__ModuleLoader__.load({
         return this[key].configured
       }
 
+      /**
+       * A deployment field's saved text: the host's value, blank where that
+       * is the default — the API host's built-in one, or a console host left
+       * to follow.
+       */
+      savedDeploymentText(field) {
+        const d = this.deployment
+        if (d.phase !== 'ready') return ''
+        if (field === 'host') return d.host && d.host !== d.defaults?.host ? d.host : ''
+        return d.consoleHost ?? ''
+      }
+
+      /** The deployment section's state: staged text over what the host serves. */
+      deploymentView() {
+        const d = this.deployment
+        const ready = d.phase === 'ready'
+        const field = (name) => {
+          const saved = this.savedDeploymentText(name)
+          const text = this.deploymentDrafts.has(name) ? this.deploymentDrafts.get(name) : saved
+          const value = normalizeOrigin(text)
+          return { text, invalid: value === undefined, dirty: this.deploymentDrafts.has(name) && value !== normalizeOrigin(saved) }
+        }
+        const host = field('host')
+        const consoleHost = field('consoleHost')
+        const defaults = d.defaults ?? { host: '', consoleHost: '' }
+        // What an empty console field resolves to, given the API host as typed.
+        const typedHost = normalizeOrigin(host.text)
+        return {
+          ready,
+          writable: ready && d.writable !== false,
+          custom: ready && d.host !== defaults.host,
+          effective: ready ? d.host : '',
+          host,
+          consoleHost,
+          hostPlaceholder: defaults.host,
+          consolePlaceholder: typedHost && typedHost !== defaults.host ? typedHost : defaults.consoleHost,
+          dirty: host.dirty || consoleHost.dirty,
+          invalid: host.invalid || consoleHost.invalid,
+          error: this.deploymentError,
+        }
+      }
+
+      /**
+       * Read the addresses from the host. After a save the host plugin is
+       * reloading, so the read is retried until the new instance answers.
+       */
+      async readDeployment(attempts = 1) {
+        for (let i = 0; i < attempts; i++) {
+          if (i > 0) await new Promise(resolve => setTimeout(resolve, DEPLOYMENT_READBACK.intervalMs))
+          let body
+          try {
+            // Page-relative, like the other host routes.
+            const response = await fetch(DEPLOYMENT_ROUTE.slice(1), { headers: { accept: 'application/json' } })
+            body = response.ok ? await response.json() : undefined
+          } catch { body = undefined }
+          if (body?.ok === true && body.value) {
+            this.deployment = { phase: 'ready', ...body.value }
+            this.store.set(this.projection())
+            return true
+          }
+        }
+        return false
+      }
+
+      editDeployment(field, text) {
+        if (!DEPLOYMENT_FIELDS.includes(field)) return
+        this.deploymentDrafts.set(field, text)
+        this.deploymentError = ''
+        this.store.set(this.projection())
+      }
+
+      discardDeployment() {
+        if (this.deploymentDrafts.size === 0 && !this.deploymentError) return
+        this.deploymentDrafts.clear()
+        this.deploymentError = ''
+        this.store.set(this.projection())
+      }
+
+      /**
+       * Write the staged addresses through the host route and report whether
+       * they landed. A refusal — a home patch or command-line overlay pinning
+       * the row, a dsh without a config editor — is kept and shown in the
+       * section, with the drafts, instead of failing silently.
+       */
+      async saveDeployment() {
+        const changes = {}
+        for (const [field, text] of this.deploymentDrafts) {
+          const value = normalizeOrigin(text)
+          if (value === undefined) return false
+          if (value !== normalizeOrigin(this.savedDeploymentText(field))) changes[field] = value
+        }
+        if (Object.keys(changes).length === 0) {
+          this.discardDeployment()
+          return true
+        }
+        this.deploymentSaving = true
+        this.deploymentError = ''
+        this.store.set(this.projection())
+        let landed = false
+        try {
+          const response = await fetch(DEPLOYMENT_ROUTE.slice(1), {
+            method: 'POST',
+            headers: { 'content-type': 'application/json', accept: 'application/json' },
+            body: JSON.stringify(changes),
+          })
+          let body
+          try { body = await response.json() } catch { body = undefined }
+          if (body?.ok === true) landed = true
+          else this.deploymentError = String(body?.error ?? `HTTP ${response.status}`)
+        } catch (error) {
+          this.deploymentError = error instanceof Error ? error.message : String(error)
+        }
+        if (landed) {
+          // The host plugin reloaded on the new address: read it back from
+          // the new instance. Should it not answer in time, show what was
+          // written rather than the old addresses.
+          if (!(await this.readDeployment(DEPLOYMENT_READBACK.attempts)) && this.deployment.phase === 'ready') {
+            const next = { ...this.deployment }
+            if ('host' in changes) next.host = changes.host || next.defaults?.host || ''
+            if ('consoleHost' in changes) next.consoleHost = changes.consoleHost
+            this.deployment = next
+          }
+          this.deploymentDrafts.clear()
+        }
+        this.deploymentSaving = false
+        this.store.set(this.projection())
+        if (landed) {
+          // A new host is a new JWT, catalog and quota: ask again right away.
+          void this.checkStatus()
+          void this.quota.load(true)
+        }
+        return landed
+      }
+
+      /** One Save: the form's own fields first (no reload), then the deployment (reloads the host plugin). */
+      async save(actions) {
+        if (typeof this.form.save === 'function') await this.form.save()
+        else actions.save?.()
+        await this.saveDeployment()
+        setTimeout(() => { void this.checkStatus() }, 800)
+      }
+
       /** Ask the host's model catalog — the same source as the composer picker. */
       async checkStatus() {
         const generation = ++this.statusGeneration
@@ -754,10 +963,9 @@ window.__ModuleLoader__.load({
         return {
           hooks: { traeCard: this.store, traeQuota: this.quota.store },
           ...actions,
-          save: () => {
-            actions.save()
-            setTimeout(() => { void this.checkStatus() }, 800)
-          },
+          save: () => { void this.save(actions) },
+          discard: () => { actions.discard?.(); this.discardDeployment() },
+          editDeployment: (field, text) => { this.editDeployment(field, text) },
           checkStatus: () => { void this.checkStatus() },
           refreshQuota: (force) => { void this.quota.load(force) },
         }
@@ -2334,6 +2542,70 @@ window.__ModuleLoader__.load({
       )
     }
 
+    /**
+     * Where the enterprise deployment lives: the API host and the console
+     * host. Folded to one line — the address in use and whether it is the
+     * public edition — since most seats never touch it, and open whenever there
+     * is something to do here: an unsaved edit, a refused save, or a
+     * connection that fails (whose message names the host it asked).
+     */
+    function DeploymentSection(props) {
+      const { t, state } = props
+      const d = state.deployment
+      const wanted = d.dirty || Boolean(d.error) || props.failing
+      const [open, setOpen] = React.useState(wanted)
+      React.useEffect(() => { if (wanted) setOpen(true) }, [wanted])
+      if (!d.ready) return null
+      const muted = { color: 'var(--dsw-alias-label-secondary)', fontSize: 'var(--dsw-font-xs-13, 13px)' }
+      const disabled = !d.writable || state.saving
+      return h('div', { style: { display: 'flex', flexDirection: 'column', gap: open ? 12 : 4, marginTop: 4 } },
+        h('div', { style: { display: 'flex', alignItems: 'center', gap: 8 } },
+          h('span', { style: { fontWeight: 600 } }, t('deployment')),
+          h(P.Tag, { tone: 'neutral' }, d.custom ? t('deploymentPrivate') : t('deploymentSaas')),
+          h('span', { style: { flex: 1 } }),
+          h(P.Button, {
+            variant: 'ghost', size: 'sm', type: 'button',
+            onClick: () => { setOpen(!open) },
+          }, open ? t('consoleCollapse') : t('consoleEdit')),
+        ),
+        !open
+          ? h('p', { style: { ...muted, margin: 0, wordBreak: 'break-all' } }, d.effective)
+          : h('div', { style: { display: 'flex', flexDirection: 'column', gap: 12 } },
+            !d.writable ? h('p', { style: { ...muted, margin: 0 } }, t('deploymentReadOnly')) : null,
+            h(P.SettingsValueField, {
+              id: 'dsh-trae2api-host',
+              label: t('deploymentHost'),
+              hint: t('deploymentHostHint'),
+              placeholder: d.hostPlaceholder,
+              disabled,
+              text: d.host.text,
+              invalid: d.host.invalid,
+              invalidLabel: t('deploymentInvalid'),
+              onEdit: (text) => { props.editDeployment('host', text) },
+            }),
+            h(P.SettingsValueField, {
+              id: 'dsh-trae2api-console-host',
+              label: t('deploymentConsole'),
+              hint: t('deploymentConsoleHint'),
+              placeholder: d.consolePlaceholder,
+              disabled,
+              text: d.consoleHost.text,
+              invalid: d.consoleHost.invalid,
+              invalidLabel: t('deploymentInvalid'),
+              onEdit: (text) => { props.editDeployment('consoleHost', text) },
+            }),
+            d.error
+              ? h('p', {
+                style: {
+                  margin: 0, fontSize: 'var(--dsw-font-xs-13, 13px)', whiteSpace: 'pre-wrap',
+                  wordBreak: 'break-word', color: 'var(--dsw-alias-state-error-primary)',
+                },
+              }, `${t('deploymentSaveFailed')}${d.error}`)
+              : null,
+          ),
+      )
+    }
+
     function TraeCard(props) {
       const { t } = props
       const state = props.useTraeCard(snapshot => snapshot)
@@ -2354,7 +2626,7 @@ window.__ModuleLoader__.load({
       // hide the only thing left to do.
       const needsConsole = quota.value?.seat === 'enterprise'
         && !(state.emailConfigured && state.consoleConfigured)
-      const settled = state.tokenConfigured && !state.credentialError && !needsConsole
+      const settled = state.tokenConfigured && !state.credentialError && !state.deployment?.error && !needsConsole
       const open = !settled || (override ?? props.editorOpen === true)
       // Folded, neither the status block nor the quota block is mounted to ask
       // for its own data, and the one line shows both: ask here.
@@ -2436,6 +2708,11 @@ window.__ModuleLoader__.load({
             configured: state.tokenConfigured,
             stateLabel: state.tokenConfigured ? t('tokenSet') : t('tokenUnset'),
             onEdit: (text) => { props.edit(TOKEN_FIELD, text) },
+          }),
+          // Right under the PAT: on a private deployment the host is the other
+          // half of "fill in the token", and the first thing to get right.
+          h(DeploymentSection, {
+            t, state, editDeployment: props.editDeployment, failing: state.status.phase === 'error',
           }),
           // Only a ToB seat needs these: a consumer account's quota comes off
           // the IDE API, and the console login would be meaningless for it.

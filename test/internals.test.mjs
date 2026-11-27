@@ -573,6 +573,67 @@ test('decodeJwt / parseExpiry read the token the way the gateway returns it', ()
   assert.equal(parseExpiry('2026-10-27T04:52:19.742Z'), Date.parse('2026-10-27T04:52:19.742Z'))
 })
 
+test('PAT exchange failures name the host that answered, and 30021 is not blamed on the PAT', async () => {
+  const { exchangeFailure, TraeAuth, TRAE_HOST } = await import('../lib/testing.mjs')
+  // The measured private-deployment case: HTTP 200, code 30021, nothing about tokens.
+  const foreign = exchangeFailure(TRAE_HOST, 200, '30021: 网络异常', '30021')
+  assert.equal(foreign.auth, false)
+  assert.match(foreign.message, /当前请求 https:\/\/api\.enterprise\.trae\.cn/)
+  assert.match(foreign.message, /部署地址/)
+  assert.doesNotMatch(foreign.message, /未过期/)
+  // A real credential refusal still points at the PAT, with the host beside it.
+  const denied = exchangeFailure('https://trae.example.com', 401, 'token expired')
+  assert.equal(denied.auth, true)
+  assert.match(denied.message, /请确认 PAT 正确且未过期（当前请求 https:\/\/trae\.example\.com）/)
+  // Anything else: host named, the deployment field suggested.
+  const other = exchangeFailure(TRAE_HOST, 400, '10101: 无效参数', '10101')
+  assert.equal(other.auth, false)
+  assert.match(other.message, /当前请求 https:\/\/api\.enterprise\.trae\.cn；若这是私有化部署/)
+
+  // End to end through TraeAuth: the code reaches the classification.
+  const original = globalThis.fetch
+  globalThis.fetch = async () => Response.json({ code: 30021, message: '网络异常' })
+  try {
+    const auth = new TraeAuth({ host: TRAE_HOST, clientId: 'c', userAgent: 'ua', readSecret: async () => 'pat-xxxxxxxxxxxxxxxx' })
+    await assert.rejects(auth.get(), (error) => {
+      assert.notEqual(error.code, 'AUTH')
+      assert.match(error.message, /HTTP 200）：30021: 网络异常。当前请求 https:\/\/api\.enterprise\.trae\.cn，它不受理这个令牌/)
+      return true
+    })
+  } finally { globalThis.fetch = original }
+})
+
+test('deployment: addresses are normalized, the console follows a private host, and a reset leaves no override', async () => {
+  const { normalizeOrigin, consoleHostFor, withDeployment, deploymentSaveError, TRAE_HOST } = await import('../lib/testing.mjs')
+  assert.equal(normalizeOrigin(''), '')
+  assert.equal(normalizeOrigin('  '), '')
+  assert.equal(normalizeOrigin('trae.corp.example'), 'https://trae.corp.example')
+  assert.equal(normalizeOrigin('https://Trae.Corp.Example/'), 'https://trae.corp.example')
+  assert.equal(normalizeOrigin('http://10.0.0.5:8080/trae//'), 'http://10.0.0.5:8080/trae')
+  assert.equal(normalizeOrigin('ftp://trae.corp.example'), undefined)
+  assert.equal(normalizeOrigin('https://trae.corp.example/?x=1'), undefined)
+  assert.equal(normalizeOrigin('https://'), undefined)
+
+  // Public edition: the public console. Private: the API host, unless set.
+  assert.equal(consoleHostFor(TRAE_HOST, ''), 'https://console.enterprise.trae.cn')
+  assert.equal(consoleHostFor('https://trae.corp.example', ''), 'https://trae.corp.example')
+  assert.equal(consoleHostFor('https://trae.corp.example', 'https://console.corp.example/'), 'https://console.corp.example')
+
+  const current = { suggestions: false, host: 'https://old.example' }
+  assert.deepEqual(withDeployment(current, { host: 'https://trae.corp.example' }), { suggestions: false, host: 'https://trae.corp.example' })
+  // Back to the default: the field goes, other fields stay.
+  assert.deepEqual(withDeployment(current, { host: '' }), { suggestions: false })
+  assert.deepEqual(withDeployment(current, { host: TRAE_HOST }), { suggestions: false })
+  assert.deepEqual(withDeployment({ consoleHost: 'https://c.example' }, { consoleHost: '' }), {})
+  assert.deepEqual(current, { suggestions: false, host: 'https://old.example' }, 'input untouched')
+
+  assert.match(
+    deploymentSaveError(new Error('Configuration for "trae2api" is overridden by a home patch or command-line overlay')),
+    /^部署地址被更高一层的配置钉住了.*overridden by a home patch/,
+  )
+  assert.equal(deploymentSaveError(new Error('Profile patch must be a YAML sequence')), 'Profile patch must be a YAML sequence')
+})
+
 test('approxTokens: CJK ~1/char, latin ~4 chars/token', () => {
   assert.equal(approxTokens('你好世界'), 4)
   assert.ok(approxTokens('abcdefgh') <= 2)

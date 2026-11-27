@@ -920,3 +920,89 @@ test('settings: the card offers who does a next-step card by default, as the hos
   assert.deepEqual(spec.parse('inline'), { kind: 'set', value: false })
   assert.deepEqual(spec.parse('subagent'), { kind: 'set', value: true })
 })
+
+test('settings: the deployment is read, staged and saved through the host route, a refusal shown with its reason', async () => {
+  const plugin = loadClient()
+  const { ctx, entry } = hostCtx()
+  const defaults = { host: 'https://api.enterprise.trae.cn', consoleHost: 'https://console.enterprise.trae.cn' }
+  let served = { host: defaults.host, consoleHost: '', consoleEffective: defaults.consoleHost, defaults, writable: true }
+  let answer = { ok: true }
+  const posted = []
+  const realFetch = globalThis.fetch
+  const settle = () => new Promise(resolve => setTimeout(resolve, 0))
+  globalThis.fetch = async (url, init) => {
+    if (!String(url).endsWith('api/dsh-trae2api/deployment')) return Response.json({ ok: false, error: 'not here' })
+    if (init?.method !== 'POST') return Response.json({ ok: true, value: served })
+    const body = JSON.parse(init.body)
+    posted.push(body)
+    // The host plugin reloads on success; the read-back sees the new address.
+    if (answer.ok) served = { ...served, host: body.host || defaults.host, consoleEffective: body.host || defaults.consoleHost }
+    return Response.json(answer)
+  }
+  try {
+    plugin.apply(ctx)
+    const card = entry('settings.models.provider-card').inject()
+    const state = () => card.hooks.traeCard.getSnapshot()
+    await settle()
+    // The public edition: blank fields, the defaults as placeholders.
+    let d = state().deployment
+    assert.equal(d.ready, true)
+    assert.equal(d.custom, false)
+    assert.equal(d.host.text, '')
+    assert.equal(d.hostPlaceholder, defaults.host)
+    assert.equal(d.consolePlaceholder, defaults.consoleHost)
+    assert.equal(state().dirty, false)
+
+    // Typing a private host stages it on the card's one Save, and the console
+    // placeholder follows it.
+    card.editDeployment('host', 'ftp://nope')
+    assert.equal(state().deployment.host.invalid, true)
+    assert.equal(state().invalid, true, 'an invalid address blocks the Save')
+    card.editDeployment('host', 'trae.corp.example')
+    d = state().deployment
+    assert.equal(d.host.invalid, false)
+    assert.equal(state().dirty, true)
+    assert.equal(d.consolePlaceholder, 'https://trae.corp.example')
+
+    // A higher layer pins the row: the reason is shown and the draft kept.
+    answer = { ok: false, error: '部署地址被更高一层的配置钉住了：……' }
+    await card.save()
+    for (let i = 0; i < 5; i++) await settle()
+    assert.deepEqual(posted.at(-1), { host: 'https://trae.corp.example' })
+    d = state().deployment
+    assert.match(d.error, /^部署地址被更高一层的配置钉住了/)
+    assert.equal(d.host.text, 'trae.corp.example')
+    assert.equal(state().dirty, true)
+    assert.equal(state().saving, false)
+
+    // Saved: read back from the reloaded plugin, nothing left staged.
+    answer = { ok: true }
+    await card.save()
+    for (let i = 0; i < 5; i++) await settle()
+    d = state().deployment
+    assert.equal(d.error, '')
+    assert.equal(d.custom, true)
+    assert.equal(d.effective, 'https://trae.corp.example')
+    assert.equal(d.host.text, 'https://trae.corp.example')
+    assert.equal(state().dirty, false)
+
+    // Cancel drops a draft; an unchanged draft posts nothing.
+    card.editDeployment('host', 'https://other.example')
+    card.discard()
+    assert.equal(state().deployment.host.text, 'https://trae.corp.example')
+    card.editDeployment('host', 'https://trae.corp.example/')
+    const before = posted.length
+    await card.save()
+    for (let i = 0; i < 5; i++) await settle()
+    assert.equal(posted.length, before)
+
+    // Emptying the field goes back to the public edition.
+    card.editDeployment('host', '')
+    await card.save()
+    for (let i = 0; i < 5; i++) await settle()
+    assert.deepEqual(posted.at(-1), { host: '' })
+    assert.equal(state().deployment.custom, false)
+  } finally {
+    globalThis.fetch = realFetch
+  }
+})
