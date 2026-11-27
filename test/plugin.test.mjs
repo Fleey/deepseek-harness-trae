@@ -17,6 +17,8 @@ test('config: only the PAT reference is user-facing, with a built-in default', (
   assert.equal(config.suggestSubagent.get(), true)
   assert.equal(plugin.Config({ suggestSubagent: false }).suggestSubagent.get(), false)
   assert.equal(config.host, 'https://api.enterprise.trae.cn')
+  // Empty = follow a private host, the public console otherwise (consoleHostFor).
+  assert.equal(config.consoleHost, '')
   assert.equal(config.ideVersionCode, '20260908')
   // The model list is asked for, not shipped: upstream, then traecli's cache.
   assert.equal(config.catalogSource, 'auto')
@@ -126,6 +128,91 @@ test('apply serves the remaining quota on a login-gated Connection route', async
     assert.equal(failed.ok, false)
     assert.match(failed.error, /无法连接 https:\/\/pay\.example.*offline/)
   } finally { globalThis.fetch = original }
+})
+
+/** apply() against a stub host; `editor` stands in for dsh's configEditor. */
+function deploymentRoute(config = {}, editor) {
+  const routes = new Map()
+  const entry = { options: { id: 'trae2api' } }
+  const ctx = {
+    logger: { info() {}, warn() {} },
+    effect() {}, on() {},
+    get: (name) => name === 'configEditor' ? editor?.(entry) : undefined,
+    inject: (deps, cb) => {
+      if (deps.includes('connection')) cb({ connection: { fetch: { register: (route) => { routes.set(route.path, route) } } } })
+    },
+    fiber: { entry },
+    llm: { registerAdapter() {}, registerConfigurableProviders() {} },
+  }
+  plugin.apply(ctx, plugin.Config({ catalogSource: 'builtin', ...config }))
+  const route = routes.get(plugin.DEPLOYMENT_ROUTE)
+  const call = async (body) => {
+    const res = await route.fetch(new Request(`http://127.0.0.1${plugin.DEPLOYMENT_ROUTE}`, body === undefined
+      ? {}
+      : { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) }))
+    return { status: res.status, body: await res.json() }
+  }
+  return { route, call }
+}
+
+test('deployment route: reads the addresses, the console following a private host', async () => {
+  assert.equal(plugin.DEPLOYMENT_ROUTE, '/api/dsh-trae2api/deployment')
+  const saas = deploymentRoute()
+  assert.deepEqual(saas.route.methods, ['GET', 'POST'])
+  const read = (await saas.call()).body
+  assert.equal(read.ok, true)
+  assert.deepEqual(read.value, {
+    host: 'https://api.enterprise.trae.cn',
+    consoleHost: '',
+    consoleEffective: 'https://console.enterprise.trae.cn',
+    defaults: { host: 'https://api.enterprise.trae.cn', consoleHost: 'https://console.enterprise.trae.cn' },
+    // No configEditor in this dsh: the card shows the fields read-only.
+    writable: false,
+  })
+  const own = (await deploymentRoute({ host: 'https://trae.corp.example/' }).call()).body.value
+  assert.equal(own.host, 'https://trae.corp.example')
+  assert.equal(own.consoleEffective, 'https://trae.corp.example')
+  const split = (await deploymentRoute({ host: 'https://trae.corp.example', consoleHost: 'https://console.corp.example' }).call()).body.value
+  assert.equal(split.consoleEffective, 'https://console.corp.example')
+})
+
+test('deployment route: a save goes through configEditor, and a refusal comes back with its reason', async () => {
+  const edits = []
+  let refuse
+  const editor = entry => ({
+    entries: () => [entry],
+    edit: async (target, change) => {
+      if (refuse) throw new Error(refuse)
+      assert.equal(target, entry, 'edits this plugin\'s own Loader entry')
+      edits.push(change({ suggestions: false, host: 'https://old.example' }))
+    },
+  })
+  const { call } = deploymentRoute({}, editor)
+  assert.equal((await call()).body.value.writable, true)
+
+  const saved = await call({ host: 'trae.corp.example/', consoleHost: '' })
+  assert.deepEqual(saved, { status: 200, body: { ok: true } })
+  // Other fields stay; an empty console host leaves the field out (follow host).
+  assert.deepEqual(edits.at(-1), { suggestions: false, host: 'https://trae.corp.example' })
+
+  await call({ host: '' })
+  assert.deepEqual(edits.at(-1), { suggestions: false }, 'empty = back to the built-in host, no override left')
+
+  const bad = await call({ host: 'ftp://nope' })
+  assert.equal(bad.status, 400)
+  assert.equal(bad.body.ok, false)
+  assert.match(bad.body.error, /ftp:\/\/nope.*不是一个 http\(s\) 地址/)
+  assert.equal(edits.length, 2, 'nothing written for an invalid address')
+
+  refuse = 'Configuration for "trae2api" is overridden by a home patch or command-line overlay'
+  const pinned = (await call({ host: 'https://trae.corp.example' })).body
+  assert.equal(pinned.ok, false)
+  assert.match(pinned.error, /^部署地址被更高一层的配置钉住了/)
+
+  // Without an editor the save is refused with where to edit instead.
+  const none = (await deploymentRoute().call({ host: 'https://trae.corp.example' })).body
+  assert.equal(none.ok, false)
+  assert.match(none.error, /configEditor.*cordis\.patch\.yml/)
 })
 
 test('apply serves the model catalog, refreshed from Trae on request', async () => {

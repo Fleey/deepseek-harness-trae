@@ -7,10 +7,11 @@
  *
  * The only thing a user sets is the PAT, from the Models page card or the
  * plugin page (browser half: lib/client.js). It lives in the dsh credential
- * store under `patEnv`, never in config. Everything else — host, identity
- * headers, model catalog, context windows, thinking levels — is built in;
- * the fields below exist only so a future Trae release can be followed from
- * cordis.patch.yml without a new plugin build.
+ * store under `patEnv`, never in config. A privately deployed enterprise
+ * edition also sets its own host there (see src/trae/deployment.ts).
+ * Everything else — identity headers, model catalog, context windows,
+ * thinking levels — is built in; the fields below exist only so a future Trae
+ * release can be followed from cordis.patch.yml without a new plugin build.
  */
 
 import type { Context, Volatile } from '@deepseek-ai/cordis'
@@ -34,6 +35,9 @@ import { isAbsolute, normalize } from 'node:path'
 import { artifactUrl, latestTurns, SHARE_API_ORIGIN, ShareError, shareOriginFor, shareUrl, TraeShare } from './trae/share.ts'
 import { TraeSuggestions } from './trae/suggest.ts'
 import { TOB_CONSOLE_HOST, TobConsole } from './trae/tob.ts'
+import {
+  consoleHostFor, DEPLOYMENT_FIELDS, deploymentSaveError, normalizeOrigin, withDeployment, type DeploymentChanges,
+} from './trae/deployment.ts'
 
 export const name = 'dsh-trae2api'
 export const inject = ['llm']
@@ -74,6 +78,17 @@ export const SUGGESTION_EVENT_ROUTE = '/api/dsh-trae2api/suggestion/event'
  *                                        mirror, on the consumer site.
  */
 export const SHARE_ROUTE = '/api/dsh-trae2api/share'
+/**
+ * Host route the settings card reads and writes the deployment's addresses
+ * through (`host` / `consoleHost`, src/trae/deployment.ts).
+ *
+ * `GET`                         → effective and configured addresses, defaults,
+ *                                 and whether this dsh can write them.
+ * `POST {host?, consoleHost?}`  → persist through configEditor; `''` = back to
+ *                                 the default. The plugin reloads on success,
+ *                                 so the card reads the result back with a GET.
+ */
+export const DEPLOYMENT_ROUTE = '/api/dsh-trae2api/deployment'
 /** Environment fallback for `cueUserId`. */
 const CUE_USER_ID_ENV = 'TRAE_USER_ID'
 
@@ -82,6 +97,12 @@ export interface Config {
   displayName: string
   /** Credential reference holding the Trae PAT (set from the UI). */
   patEnv: Volatile<string>
+  /**
+   * The enterprise API host: PAT exchange, catalog, llm_raw_chat. The public
+   * SaaS by default; a private deployment's own origin otherwise, set from the
+   * settings card (DEPLOYMENT_ROUTE). Not volatile: changing it reloads the
+   * plugin, which is what a new host needs.
+   */
   host: string
   /**
    * Origin the share API is spoken on. Empty = `work.trae.cn`, the origin the
@@ -108,7 +129,11 @@ export interface Config {
   shareHost: string
   /** Host serving the quota (额度) API; empty = ask CheckLogin, fall back to api.trae.cn. */
   payHost: string
-  /** Enterprise console origin, where a ToB seat's real figures live. */
+  /**
+   * Enterprise console origin, where a ToB seat's real figures live. Empty =
+   * follow `host` on a private deployment, the public console otherwise
+   * (`consoleHostFor`).
+   */
   consoleHost: string
   /** Console account e-mail; empty = no enterprise quota lookup. */
   consoleEmail: string
@@ -179,11 +204,13 @@ export const Config: Schema<Config> = Schema.object({
   displayName: Schema.string().default('Trae'),
   patEnv: Schema.string().role('credential-ref').default('TRAE_PAT').volatile()
     .description('Trae 个人访问令牌（PAT）在凭据库里的名字'),
-  host: Schema.string().default(TRAE_HOST),
+  host: Schema.string().default(TRAE_HOST)
+    .description('企业版接口地址；私有化部署填自己的（Trae 客户端 storage.json 里的 iCubeHostInfo.apiHost）。设置卡片的「部署地址」改的就是它，保存后插件重载'),
   shareHost: Schema.string().default(SHARE_HOST)
     .description('分享接口所在的站点；空 = trae-api-cn.mchost.guru（TRAE SOLO CN 客户端的写接口，链接拼在 share.traecontent.cn 上）。企业版与消费版是两个独立的分享命名空间，互不可见'),
   payHost: Schema.string().default(''),
-  consoleHost: Schema.string().default(TOB_CONSOLE_HOST),
+  consoleHost: Schema.string().default('')
+    .description(`企业控制台地址；空 = 私有化部署跟随 host，公网企业版用 ${TOB_CONSOLE_HOST}`),
   consoleEmail: Schema.string().default(''),
   consoleEmailEnv: Schema.string().role('credential-ref').default('TRAE_CONSOLE_EMAIL').volatile()
     .description('企业控制台邮箱在凭据库里的名字'),
@@ -217,6 +244,11 @@ export const Config: Schema<Config> = Schema.object({
 }) as unknown as Schema<Config>
 
 type CredentialsService = { resolve(ref: string): Promise<{ value?: string } | undefined> }
+/** The slice of dsh's configEditor (`@deepseek-ai/dsh-config-editor`) used here. */
+type ConfigEditorService = {
+  entries(): unknown[]
+  edit(entry: unknown, change: (current: Record<string, unknown>) => Record<string, unknown>): Promise<void>
+}
 /** The slice of dsh's Host Connection service used here: exact, login-gated `/api/*` routes. */
 type ConnectionService = {
   fetch: {
@@ -240,7 +272,8 @@ export function apply(ctx: Context, config: Config): void {
     )
   } catch (error) { logger.warn('dsh-trae2api: settings integration unavailable', error) }
 
-  const host = config.host.replace(/\/+$/, '')
+  const host = config.host.trim().replace(/\/+$/, '') || TRAE_HOST
+  const consoleHost = consoleHostFor(host, config.consoleHost)
   const userAgent = `codex_exec/${config.clientVersion} (dsh-trae2api) unknown (codex_exec; ${config.clientVersion})`
 
   /** A secret from dsh's credential store, falling back to the environment. */
@@ -261,7 +294,7 @@ export function apply(ctx: Context, config: Config): void {
   // Enterprise seats only: their figures are not on the IDE-facing API at all
   // (see src/trae/tob.ts). Without a console account this stays inert.
   const tob = new TobConsole({
-    host: config.consoleHost,
+    host: consoleHost,
     userAgent,
     // The card writes the e-mail to the credential store like the password, so
     // saving the pair never has to touch config; `consoleEmail` stays as a
@@ -318,7 +351,7 @@ export function apply(ctx: Context, config: Config): void {
   })
 
   // The account as the IDE login sees it: user id for reports, privacy gate.
-  const userInfo = new TraeUserInfo({ host: config.consoleHost, auth, userAgent })
+  const userInfo = new TraeUserInfo({ host: consoleHost, auth, userAgent })
   // On by default, like the IDE's own reporting. The user id comes from
   // GetUserInfo (the JWT does not carry it); a configured one only overrides
   // the id, never the account's privacy mode.
@@ -541,6 +574,67 @@ export function apply(ctx: Context, config: Config): void {
         },
       })
     } catch (error) { logger.warn('dsh-trae2api: catalog route unavailable', error) }
+    // The deployment's addresses, for the card's 部署地址 section. A write goes
+    // through configEditor like the settings service's own, but these fields
+    // are not volatile: the edit reloads this plugin before it settles. The
+    // answer still goes out — an exact route that is unregistered mid-request
+    // keeps serving it — and the card reads the result back from the new
+    // instance.
+    try {
+      const editorTarget = (): { editor: ConfigEditorService; entry: unknown } | undefined => {
+        let editor: ConfigEditorService | undefined
+        try { editor = anyCtx.get('configEditor') as ConfigEditorService | undefined } catch { editor = undefined }
+        const entry = anyCtx.fiber?.entry
+        if (!editor || !entry) return undefined
+        try { return editor.entries().includes(entry) ? { editor, entry } : undefined } catch { return undefined }
+      }
+      const view = () => ({
+        host,
+        consoleHost: config.consoleHost.trim().replace(/\/+$/, ''),
+        consoleEffective: consoleHost,
+        defaults: { host: TRAE_HOST, consoleHost: TOB_CONSOLE_HOST },
+        writable: editorTarget() !== undefined,
+      })
+      child.connection.fetch.register({
+        path: DEPLOYMENT_ROUTE,
+        methods: ['GET', 'POST'],
+        requestBody: 'buffered',
+        fetch: async (request) => {
+          if (request.method !== 'POST') return Response.json({ ok: true, value: view() })
+          let input: unknown
+          try { input = await request.json() } catch { input = undefined }
+          if (typeof input !== 'object' || input === null) {
+            return Response.json({ ok: false, error: '请求体不是 JSON 对象' }, { status: 400 })
+          }
+          const changes: DeploymentChanges = {}
+          for (const field of DEPLOYMENT_FIELDS) {
+            const raw = (input as Record<string, unknown>)[field]
+            if (raw === undefined) continue
+            const value = typeof raw === 'string' ? normalizeOrigin(raw) : undefined
+            if (value === undefined) {
+              return Response.json({ ok: false, error: `「${String(raw).trim()}」不是一个 http(s) 地址` }, { status: 400 })
+            }
+            changes[field] = value
+          }
+          if (Object.keys(changes).length === 0) return Response.json({ ok: true, value: view() })
+          const target = editorTarget()
+          if (!target) {
+            return Response.json({
+              ok: false,
+              error: '这个 dsh 没有可写的配置编辑器（configEditor），部署地址只能手改 profile 的 cordis.patch.yml：- id: trae2api / config: { host: … }',
+            })
+          }
+          logger.info(`dsh-trae2api: deployment -> ${JSON.stringify(changes)}`)
+          try {
+            await target.editor.edit(target.entry, current => withDeployment(current, changes))
+          } catch (error) {
+            logger.warn('dsh-trae2api: deployment not saved', error)
+            return Response.json({ ok: false, error: deploymentSaveError(error) })
+          }
+          return Response.json({ ok: true })
+        },
+      })
+    } catch (error) { logger.warn('dsh-trae2api: deployment route unavailable', error) }
     // `?session=<id>`: that harness session's id as the plugin sees it, plus
     // the upstream conversation its last Trae turn ran in and the variant it
     // ran on. For the composer's session-id chip and for bug reports — an

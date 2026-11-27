@@ -9,7 +9,8 @@ export {
   toTraeMessages, repairToolHistory, traeEvents, wireContent, LoopDetector, TextToolCallSniffer, CodeScanner,
   sessionUuid, conversationUuid, classify, httpCode, approxTokens, toTraeTools, normalizeToolSchema, normalizeToolSchemas,
 } from '../src/trae/wire.ts'
-export { decodeJwt, parseExpiry } from '../src/trae/auth.ts'
+export { decodeJwt, parseExpiry, exchangeFailure, FOREIGN_TOKEN_CODES, TraeAuth, TRAE_HOST } from '../src/trae/auth.ts'
+export { normalizeOrigin, consoleHostFor, withDeployment, deploymentSaveError } from '../src/trae/deployment.ts'
 export { traeDebugLine, traeDebugTime, traceOf, traeAppName, isCnHost, DEBUG_MISSING, TRAE_APP_VERSION } from '../src/trae/debug.ts'
 export { TraeAdapter, effortFor } from '../src/adapter.ts'
 export { parseQuota, TraeQuota, QUOTA_PATHS, enterpriseTenant } from '../src/trae/quota.ts'
