@@ -1,10 +1,19 @@
 # dsh-trae2api
 
-一个 DeepSeek Harness（dsh）插件：在 Desktop / Web / CLI 里直接用 **Trae 企业版的模型**。
+**在 DeepSeek Harness（dsh）里直接用公司发的 Trae 企业版模型额度，不用再跑一个中转进程。**
+
+以前要用 Trae 的模型，得另外起 trae2api、装 Python 或 traecli。这个插件自己直连 Trae 的
+`llm_raw_chat` 接口（和 trae2api 的 direct 模式同一套协议），在 Desktop / Web / CLI 里都能用。
 **只需要填一个 Trae 个人访问令牌（PAT），其它什么都不用配。**
 
-v0.3 起插件自己直连 Trae 的 `llm_raw_chat` 接口（和 trae2api 的 direct 模式同一套协议），
-**不再需要 trae2api 进程、不需要 Python、不需要 traecli**。
+- **一个 PAT 就够**：不需要 trae2api 进程、Python 或 traecli，JWT 快过期时自动续。
+- **模型目录是问上游来的**：Trae 下线模型后，选择器里不会留着发一次错一次的死项；断网时回退到内置表。
+- **完整的对话能力**：流式正文、流式 thinking、function calling、token 用量，思考档位在模型菜单里选。
+- **实时显示额度**：聊天里直接看 Trae 额度，ToB（企业席位）和 ToC 都支持。
+- **支持私有化部署**：在模型卡片的「部署地址」里填自己的地址。
+- **附带的小功能**：分享会话为网页、查看/复制会话 ID、像 Claude 一样的「下一步选择」卡片。
+
+安装见[安装到 Desktop](#安装到-desktop)，PAT 从哪来见[PAT 从哪来](#pat-从哪来)。
 
 ## 插件相关功能界面
 
@@ -124,10 +133,10 @@ v0.3 起插件自己直连 Trae 的 `llm_raw_chat` 接口（和 trae2api 的 dir
 
 ### 用 tgz 安装（发给别人）
 
-`dsh-trae2api-0.13.0.tgz` 是预构建好的包，不需要构建权限：
+`dsh-trae2api-0.13.1.tgz` 是预构建好的包，不需要构建权限：
 
 ```sh
-dsh plugin --profile desktop add ./dsh-trae2api-0.13.0.tgz
+dsh plugin --profile desktop add ./dsh-trae2api-0.13.1.tgz
 ```
 
 装完同样去 **设置 → 模型 → Trae** 填 PAT。tgz 方式下插件自带全部代码，和项目目录无关。
