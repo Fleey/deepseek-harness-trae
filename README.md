@@ -109,10 +109,17 @@
 2. 终端里（`dsh` 命令可在 Desktop 菜单「管理 dsh 命令…」注册）：
 
    ```sh
-   dsh plugin --profile desktop add /Users/leeyf/Desktop/trae/dsh-plugin
+   dsh plugin --profile desktop add dsh-trae2api
    ```
 
-   也可以在侧栏 **插件 → 添加插件** 里填这个目录的绝对路径。
+   这是从 npm 装（[`dsh-trae2api`](https://www.npmjs.com/package/dsh-trae2api)），装的是最新发布版。
+   也可以在侧栏 **插件 → 添加插件** 里填 `dsh-trae2api`。
+
+   自己改代码时，改成装本地目录（先 `npm run build`），填项目目录的绝对路径即可：
+
+   ```sh
+   dsh plugin --profile desktop add /path/to/deepseek-harness-trae
+   ```
 
 3. 重新打开 Desktop，去 **设置 → 模型 → Trae**，把 PAT 填进去、保存。
    卡片底部的 **连接状态** 会显示是否连上、有哪些模型。
@@ -133,7 +140,8 @@
 
 ### 用 tgz 安装（发给别人）
 
-`dsh-trae2api-0.13.1.tgz` 是预构建好的包，不需要构建权限：
+对方连不上 npm 时用这个。`dsh-trae2api-0.13.1.tgz` 是预构建好的包，不需要构建权限，
+也可以从 [GitHub Releases](https://github.com/Fleey/deepseek-harness-trae/releases) 下载：
 
 ```sh
 dsh plugin --profile desktop add ./dsh-trae2api-0.13.1.tgz
