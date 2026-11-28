@@ -18,6 +18,11 @@
     "README.md"
   ],
   "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Fleey/deepseek-harness-trae.git"
+  },
+  "homepage": "https://github.com/Fleey/deepseek-harness-trae#readme",
   "engines": {
     "dsh": ">=0.2.0-rc.2"
   },
