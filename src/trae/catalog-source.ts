@@ -331,11 +331,28 @@ export interface CatalogOptions {
   retryAfterMs?: number
   /** The same, when upstream was never asked because the PAT could not be read. */
   retryNoCredentialMs?: number
+  /**
+   * How long an upstream answer is served before the next `ready()` asks
+   * again. The host keeps this plugin loaded across windows and sessions, so
+   * without it a list fetched once at start-up is what every later visit sees.
+   */
+  staleAfterMs?: number
+  /**
+   * How long `ready()` waits for that re-ask when it already holds an upstream
+   * list: long enough for a normal answer to land, short enough that a slow
+   * upstream never holds the picker or a turn — the old list is served and the
+   * refresh lands for the next caller.
+   */
+  staleWaitMs?: number
   logger?: { info(...a: unknown[]): void; warn(...a: unknown[]): void }
 }
 
 const FETCH_TIMEOUT_MS = 15_000
 const READY_WAIT_MS = 15_000
+/** An upstream list is re-asked after this long (see `staleAfterMs`). */
+const STALE_AFTER_MS = 5 * 60_000
+/** See `staleWaitMs`. */
+const STALE_WAIT_MS = 3_000
 /** A failing upstream is asked again at most this often. */
 const RETRY_AFTER_MS = 60_000
 /**
@@ -350,11 +367,12 @@ const MISSING_CREDENTIAL = 'MISSING_CREDENTIAL'
 
 /**
  * The catalog the adapter asks. It holds the newest snapshot it managed to
- * build and refreshes once per plugin start — a plugin reload (and a saved PAT,
- * which resets it) is therefore also a catalog refresh. `refresh(true)` is the
- * manual path.
+ * build, refreshes on first use after plugin start, and again on the first use
+ * after an upstream answer is `staleAfterMs` old — the host stays up for days,
+ * so a plugin reload cannot be the only way a new model shows up. A saved PAT
+ * resets it; `refresh(true)` is the manual path.
  *
- * Only upstream settles it. A refresh that had to fall back to traecli's cache
+ * Upstream is the answer it settles on. A refresh that had to fall back to traecli's cache
  * or the built-in table is served as it is, and asked again once its cooldown
  * is over: those sources cannot say which models take images (the cache claims
  * images for every model, so a model the built-in table does not know is
@@ -366,8 +384,9 @@ export class TraeCatalog {
   private inflight: Promise<CatalogSnapshot> | undefined
   /**
    * When `ready()` may ask again: undefined before the first refresh (and
-   * after a reset), Infinity once upstream has answered or the mode never asks
-   * it, otherwise the end of the fallback's cooldown.
+   * after a reset), `staleAfterMs` past the last refresh while an upstream list
+   * is served, Infinity when the mode never asks upstream, otherwise the end of
+   * the fallback's cooldown.
    */
   private retryAt: number | undefined
 
@@ -379,23 +398,27 @@ export class TraeCatalog {
   }
 
   /**
-   * Refresh once per plugin start — again after a cooldown while upstream has
-   * not answered; concurrent callers share the one attempt.
+   * Refresh on first use, then again once the answer has gone stale (an
+   * upstream list) or its cooldown is over (a fallback); concurrent callers
+   * share the one attempt.
    *
    * A caller waiting on a turn never waits indefinitely: past `readyWaitMs`
    * this answers with the snapshot it already has (the built-in table on a
-   * first run) and leaves the refresh running for the next caller. `signal`
-   * is the caller's own — a stop press rejects instead of waiting out the
-   * deadline.
+   * first run) and leaves the refresh running for the next caller. Re-asking
+   * for a stale upstream list waits only `staleWaitMs`, since what it already
+   * has is a real answer. `signal` is the caller's own — a stop press rejects
+   * instead of waiting out the deadline.
    */
   ready(signal?: AbortSignal): Promise<CatalogSnapshot> {
     if (this.retryAt !== undefined && Date.now() < this.retryAt) return Promise.resolve(this.current)
-    return this.race(this.refresh(), signal)
+    const wait = this.current.origin === 'upstream'
+      ? this.opts.staleWaitMs ?? STALE_WAIT_MS
+      : this.opts.readyWaitMs ?? READY_WAIT_MS
+    return this.race(this.refresh(), signal, wait)
   }
 
   /** The refresh, the wait deadline and the caller's stop, whichever lands first. */
-  private race(attempt: Promise<CatalogSnapshot>, signal: AbortSignal | undefined): Promise<CatalogSnapshot> {
-    const wait = this.opts.readyWaitMs ?? READY_WAIT_MS
+  private race(attempt: Promise<CatalogSnapshot>, signal: AbortSignal | undefined, wait: number): Promise<CatalogSnapshot> {
     if (wait <= 0 && !signal) return attempt
     return new Promise<CatalogSnapshot>((resolve, reject) => {
       let settled = false
@@ -426,9 +449,12 @@ export class TraeCatalog {
     if (this.inflight && !force) return this.inflight
     const attempt = this.load().then(({ next, retryIn }) => {
       if (next) this.current = next
-      // Upstream's answer settles it, whether new or kept from an earlier
-      // refresh; only a fallback is asked again once its cooldown is over.
-      this.retryAt = retryIn === undefined || this.current.origin === 'upstream' ? Infinity : Date.now() + retryIn
+      // An upstream list, new or kept from an earlier refresh, is served until
+      // it goes stale; a fallback is asked again once its (shorter) cooldown is
+      // over; a mode that never asks upstream has nothing to ask again.
+      this.retryAt = this.current.origin === 'upstream'
+        ? Date.now() + (this.opts.staleAfterMs ?? STALE_AFTER_MS)
+        : retryIn === undefined ? Infinity : Date.now() + retryIn
       return this.current
     }).finally(() => {
       if (this.inflight === attempt) this.inflight = undefined

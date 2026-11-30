@@ -259,6 +259,50 @@ test('catalog store: a fallback is asked again after its cooldown, and upstream 
   assert.equal(fetches, 2)
 })
 
+test('catalog store: an upstream list goes stale and the next visit asks again, without waiting on a slow upstream', async () => {
+  const { name, upstream } = withNewModel()
+  const before = fixture('detail_param.json')
+  let fetches = 0
+  let answer = before
+  let hang = false
+  const store = new TraeCatalog({
+    cacheFile: '',
+    staleAfterMs: 40,
+    staleWaitMs: 20,
+    fetchUpstream: async () => {
+      fetches++
+      if (hang) await new Promise(r => setTimeout(r, 80))
+      return answer
+    },
+  })
+  const first = await store.ready()
+  assert.equal(first.origin, 'upstream')
+  assert.equal(first.find(name), undefined)
+  // Fresh: served as is.
+  await store.ready()
+  assert.equal(fetches, 1)
+
+  // Upstream added a model; once the list is stale, the next visit sees it.
+  answer = upstream
+  await new Promise(r => setTimeout(r, 60))
+  const second = await store.ready()
+  assert.equal(fetches, 2)
+  assert.ok(second.find(name), 'the new model is listed')
+
+  // A slow re-ask never holds the caller: it gets the list it had, and the
+  // refresh lands for the next one.
+  answer = before
+  hang = true
+  await new Promise(r => setTimeout(r, 60))
+  const waited = Date.now()
+  const third = await store.ready()
+  assert.ok(Date.now() - waited < 70, 'answered before upstream did')
+  assert.ok(third.find(name), 'the previous list, not an empty one')
+  await new Promise(r => setTimeout(r, 100))
+  assert.equal(store.snapshot.find(name), undefined, 'the late answer landed')
+  assert.equal(fetches, 3)
+})
+
 test('catalog store: a PAT not readable yet (host still starting) is asked again soon, not after the long cooldown', async () => {
   const { name, upstream, cacheText } = withNewModel()
   let fetches = 0
