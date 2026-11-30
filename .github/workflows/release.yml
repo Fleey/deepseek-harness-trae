@@ -1,0 +1,101 @@
+# Publish whatever version main holds, once: to npm, and as a GitHub release
+# with the tgz attached. A version bump (`npm run release -- patch`) is what
+# triggers it; a run on a version that is already out does nothing, so a
+# re-run is safe and a half-finished one (npm done, release not) is completed.
+name: release
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - package.json
+      - .github/workflows/release.yml
+  workflow_dispatch:
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+permissions:
+  contents: write   # tag + GitHub release
+  id-token: write   # npm provenance / trusted publishing
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+          registry-url: https://registry.npmjs.org
+
+      - name: What is left to publish
+        id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version=$(node -p "require('./package.json').version")
+          if ! [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::package.json version is not x.y.z: $version"; exit 1
+          fi
+          name=$(node -p "require('./package.json').name")
+          npm_done=false; release_done=false
+          if [ -n "$(npm view "$name@$version" version 2>/dev/null)" ]; then npm_done=true; fi
+          if gh release view "v$version" >/dev/null 2>&1; then release_done=true; fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "name=$name" >> "$GITHUB_OUTPUT"
+          echo "npm_done=$npm_done" >> "$GITHUB_OUTPUT"
+          echo "release_done=$release_done" >> "$GITHUB_OUTPUT"
+          echo "$name@$version — npm: $npm_done, GitHub release: $release_done"
+
+      - name: Build and test
+        if: steps.plan.outputs.npm_done != 'true' || steps.plan.outputs.release_done != 'true'
+        run: |
+          npm install --no-audit --no-fund
+          npm run typecheck
+          npm run build
+          npm run build:test
+          npm test
+
+      - name: Publish to npm
+        if: steps.plan.outputs.npm_done != 'true'
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          # Trusted publishing (no token) needs npm >= 11.5.
+          npm install -g npm@11 --no-audit --no-fund
+          npm publish --provenance --access public
+
+      - name: GitHub release
+        if: steps.plan.outputs.release_done != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.plan.outputs.version }}
+          NAME: ${{ steps.plan.outputs.name }}
+        run: |
+          tgz=$(npm pack --silent | tail -n 1)
+          # Notes: the body of the `chore: release x.y.z` commit (what
+          # `npm run release -- ... -m "..."` wrote), minus trailers, then
+          # the install steps every release carries.
+          commit=$(git log -1 --format=%H --grep="^chore: release $VERSION\$" || true)
+          body=""
+          if [ -n "$commit" ]; then
+            body=$(git log -1 --format=%b "$commit" | grep -vE '^[A-Za-z-]+-By: ' || true)
+          fi
+          {
+            if [ -n "$(echo "$body" | tr -d '[:space:]')" ]; then printf '%s\n\n' "$body"; fi
+            printf '## 安装\n\n'
+            printf '```sh\ndsh plugin --profile desktop add %s\n```\n\n' "$NAME"
+            printf '连不上 npm 时，下载附件 `%s`，然后：\n\n' "$tgz"
+            printf '```sh\ndsh plugin --profile desktop add ./%s\n```\n\n' "$tgz"
+            printf '装完去 **设置 → 模型 → Trae** 填 Trae 个人访问令牌（PAT）即可。\n'
+          } > notes.md
+          gh release create "v$VERSION" "$tgz" \
+            --title "v$VERSION" \
+            --target "$GITHUB_SHA" \
+            --notes-file notes.md \
+            --generate-notes

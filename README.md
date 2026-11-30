@@ -561,6 +561,23 @@ npm run build:test # 产出 lib/testing.mjs，供单元测试导入内部纯函�
 npm test           # 目录、消息转换、SSE 解码、重复检测、文本工具调用、PAT/JWT 解析等
 ```
 
+### 发版
+
+在干净且与 origin 同步的 `main` 上：
+
+```sh
+npm run release -- patch -m "这一版改了什么"   # 或 minor / major / 1.2.3；--no-push 只提交不推送
+```
+
+脚本会改 `package.json` 的版本号和本文里的 tgz 文件名，重新构建 `lib/`、跑类型检查和测试，
+提交 `chore: release x.y.z` 并推送。推送后 GitHub Actions（`.github/workflows/release.yml`）
+把这个版本发到 npm，并创建 `vx.y.z` Release、附上 tgz；`-m` 的内容就是 Release 说明。
+已经发过的版本不会重复发，失败了直接在 Actions 里 Re-run 即可。
+
+发 npm 需要仓库里有 `NPM_TOKEN` secret（npm 的 Automation / Granular token），或者在
+npmjs.com 给这个包配好 Trusted Publisher（仓库 `Fleey/deepseek-harness-trae`、
+workflow `release.yml`），两者有一个就行。
+
 源码：
 - `src/index.ts` —— 宿主端：注册模型来源和 Models 页的 Trae 行。
 - `src/adapter.ts` —— dsh `LlmAdapter`，组装 llm_raw_chat 请求、解流、重组工具调用、兜底。
@@ -568,7 +585,7 @@ npm test           # 目录、消息转换、SSE 解码、重复检测、文本�
 - `src/trae/deployment.ts` —— 部署地址（`host` / `consoleHost`）的规范化、控制台跟随规则，以及卡片经 configEditor 写回 profile 的那一步。
 - `src/trae/catalog.ts` —— 目录的数据结构，外加断网兜底用的 20 个模型（其中 14 个走 Max）。
 - `src/trae/catalog-source.ts` —— 运行时目录：上游 `batch_get_detail_param` 与 traecli 缓存的
-  解析、三级兜底、每次插件启动刷新一次的 `TraeCatalog`。
+  解析、三级兜底，以及插件启动时刷新、上游那份满 5 分钟后下次用到时再刷新的 `TraeCatalog`。
 - `src/trae/wire.ts` —— 消息转换、SSE、错误分类、重复检测、文本工具调用嗅探。
 - `src/trae/quota.ts` —— 额度查询：CheckLogin 发现支付网关、v1/v2 兜底、宽容解析、企业席位判定。
 - `src/trae/tob.ts` —— 企业版额度：控制台密码登录 + 个人配额/按模型用量两条接口。
