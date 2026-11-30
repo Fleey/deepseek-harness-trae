@@ -576,7 +576,7 @@ npm run release -- patch -m "这一版改了什么"   # 或 minor / major / 1.2.
 
 发 npm 需要仓库里有 `NPM_TOKEN` secret（npm 的 Automation / Granular token），或者在
 npmjs.com 给这个包配好 Trusted Publisher（仓库 `Fleey/deepseek-harness-trae`、
-workflow `release.yml`），两者有一个就行。
+workflow `release.yml`、environment `main`，允许直接 publish），两者有一个就行。
 
 源码：
 - `src/index.ts` —— 宿主端：注册模型来源和 Models 页的 Trae 行。

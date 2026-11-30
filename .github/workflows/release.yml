@@ -23,6 +23,9 @@ permissions:
 jobs:
   release:
     runs-on: ubuntu-latest
+    # npm's Trusted Publisher for this package is pinned to this environment;
+    # a run outside it is refused.
+    environment: main
     steps:
       - uses: actions/checkout@v5
         with:
