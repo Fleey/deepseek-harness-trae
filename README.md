@@ -140,11 +140,11 @@
 
 ### 用 tgz 安装（发给别人）
 
-对方连不上 npm 时用这个。`dsh-trae2api-0.13.1.tgz` 是预构建好的包，不需要构建权限，
+对方连不上 npm 时用这个。`dsh-trae2api-0.13.2.tgz` 是预构建好的包，不需要构建权限，
 也可以从 [GitHub Releases](https://github.com/Fleey/deepseek-harness-trae/releases) 下载：
 
 ```sh
-dsh plugin --profile desktop add ./dsh-trae2api-0.13.1.tgz
+dsh plugin --profile desktop add ./dsh-trae2api-0.13.2.tgz
 ```
 
 装完同样去 **设置 → 模型 → Trae** 填 PAT。tgz 方式下插件自带全部代码，和项目目录无关。
