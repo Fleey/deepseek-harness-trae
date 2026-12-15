@@ -1006,3 +1006,32 @@ test('settings: the deployment is read, staged and saved through the host route,
     globalThis.fetch = realFetch
   }
 })
+
+test('settings: the card reads the model catalog from the models remote namespace', async () => {
+  const plugin = loadClient()
+  const { ctx, entry } = hostCtx()
+  const calls = []
+  ctx.remote.models = {
+    catalog: async () => {
+      calls.push('models.catalog')
+      return {
+        ok: true,
+        value: {
+          groups: [{ id: 'trae', name: 'Trae', models: [{ id: 'm1', name: 'M1' }] }],
+          failures: [],
+        },
+      }
+    },
+  }
+  ctx.remote.session = {
+    modelCatalog: async () => { throw new Error('session.modelCatalog is gone') },
+  }
+  plugin.apply(ctx)
+  const card = entry('settings.models.provider-card').inject()
+  card.checkStatus()
+  await new Promise(resolve => setTimeout(resolve, 0))
+  const status = card.hooks.traeCard.getSnapshot().status
+  assert.deepEqual(calls, ['models.catalog'])
+  assert.equal(status.phase, 'ready')
+  assert.deepEqual(status.models, ['M1'])
+})

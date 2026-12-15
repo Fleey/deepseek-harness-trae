@@ -24,7 +24,7 @@
   },
   "homepage": "https://github.com/Fleey/deepseek-harness-trae#readme",
   "engines": {
-    "dsh": ">=0.2.0-rc.2"
+    "dsh": "^0.3.0-rc.2"
   },
   "keywords": [
     "dsh",
