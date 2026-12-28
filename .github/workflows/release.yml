@@ -92,9 +92,10 @@ jobs:
           {
             if [ -n "$(echo "$body" | tr -d '[:space:]')" ]; then printf '%s\n\n' "$body"; fi
             printf '## 安装\n\n'
-            printf '```sh\ndsh plugin --profile desktop add %s\n```\n\n' "$NAME"
-            printf '连不上 npm 时，下载附件 `%s`，然后：\n\n' "$tgz"
-            printf '```sh\ndsh plugin --profile desktop add ./%s\n```\n\n' "$tgz"
+            printf '**桌面版**请打开 **插件 → 添加插件**，输入 `%s@%s`。如果已有旧版，请先在插件页卸载旧版。\n\n' "$NAME" "$VERSION"
+            printf '也可以下载附件 `%s`，在 **添加插件** 中粘贴它的绝对路径。\n\n' "$tgz"
+            printf '**Web 版**使用默认的 `web` 配置时，可以运行以下命令。\n\n'
+            printf '```sh\ndsh plugin --profile web add %s@%s\n```\n\n' "$NAME" "$VERSION"
             printf '装完去 **设置 → 模型 → Trae** 填 Trae 个人访问令牌（PAT）即可。\n'
           } > notes.md
           gh release create "v$VERSION" "$tgz" \
