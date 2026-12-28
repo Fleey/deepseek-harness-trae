@@ -4,15 +4,20 @@
  */
 
 import { randomUUID } from 'node:crypto'
+import type { AttachmentStore, ImageAttachmentRef, ImageRequestTarget } from '@deepseek-ai/dsh-attachment'
 import {
   LlmAdapter,
   LlmError,
-  type ContentBlock,
+  isAgentLoopRequest,
+  offloadedImageText,
+  projectOffloadedImages,
   type FinishReason,
   type GenerateOptions,
+  type ImageAttachmentAccessResolver,
   type LlmModelInfo,
   type LlmProviderInfo,
   type LlmResolvedModelInfo,
+  type PreparedAdapterCall,
   type ReasoningEffortId,
   type StreamChunk,
   type TokenUsage,
@@ -83,27 +88,14 @@ export interface AdapterOptions {
    * provider that cannot project images) degrades images to their
    * `[image omitted]` note instead of failing the turn.
    */
-  resolveAttachments?: () => AttachmentStoreLike | undefined
-  /** A main-loop request (one carrying tools) is about to run in this session. */
+  resolveAttachments?: () => Pick<AttachmentStore, 'readImageRequest'> | undefined
+  /** Read-only path in the tool execution environment, when the host has one. */
+  resolveImageAccess?: ImageAttachmentAccessResolver
+  /** A main-loop request is about to run in this session. */
   onTurnStart?: (sessionId: string) => void
   /** A main-loop request ended the turn with a plain answer, no tool calls. */
   onTurnEnd?: (turn: FinishedTurn) => void
   logger: { info(...a: unknown[]): void; warn(...a: unknown[]): void }
-}
-
-/**
- * The slice of `@deepseek-ai/dsh-attachment`'s AttachmentStore used here:
- * `readImageRequest(ref, target)` returns deterministic request bytes for one
- * durable normalized image reference (the same seam dsh-llm-deepseek uses).
- * `ImageBlock` is imported structurally so the plugin keeps only dsh-llm as a
- * declared dependency.
- */
-export interface AttachmentStoreLike {
-  readImageRequest(
-    ref: ImageBlock['attachment'],
-    target: { width: number; height: number; maxBytes: number },
-    signal?: AbortSignal,
-  ): Promise<{ data: Uint8Array; mediaType: string; bytes: number; width: number; height: number }>
 }
 
 /**
@@ -131,13 +123,11 @@ export interface SessionTurn {
 
 const sleep = (ms: number): Promise<void> => new Promise(r => setTimeout(r, ms))
 
-type ImageBlock = Extract<ContentBlock, { type: 'image' }>
-
-/** Every image occurrence in the request, in message order (deduplicated by caller). */
-function* imageRefs(options: GenerateOptions): Generator<ImageBlock['attachment']> {
+/** Trae accepts image parts only on user messages. */
+function* imageRefs(options: GenerateOptions): Generator<ImageAttachmentRef> {
   for (const message of options.messages) {
-    const content = (message as { content?: readonly ContentBlock[] }).content ?? []
-    for (const block of content) if (block.type === 'image') yield (block as ImageBlock).attachment
+    if (message.role !== 'user') continue
+    for (const block of message.content) if (block.type === 'image') yield block.attachment
   }
 }
 
@@ -260,6 +250,7 @@ export class TraeAdapter extends LlmAdapter {
    * and `ready` itself gives up on the snapshot it has rather than hang.
    */
   private catalog(signal?: AbortSignal): Promise<CatalogSnapshot> {
+    signal?.throwIfAborted()
     return this.opts.catalog?.ready(signal) ?? Promise.resolve(BUILTIN_SNAPSHOT)
   }
 
@@ -301,8 +292,21 @@ export class TraeAdapter extends LlmAdapter {
     }))
   }
 
-  override async resolveModel(provider: string, model: string): Promise<LlmResolvedModelInfo> {
-    const known = (await this.catalog()).find(model)
+  override async resolveModel(provider: string, model: string, signal?: AbortSignal): Promise<LlmResolvedModelInfo> {
+    return this.modelInfo(provider, model, (await this.catalog(signal)).find(model))
+  }
+
+  // The model may change its image support, window or upstream key on any
+  // refresh. Keep request preparation and dispatch on the same snapshot.
+  override async prepareCall(provider: string, model: string, signal?: AbortSignal): Promise<PreparedAdapterCall> {
+    const catalog = await this.catalog(signal)
+    return {
+      model: this.modelInfo(provider, model, catalog.find(model)),
+      stream: options => this.streamWithCatalog(options, catalog),
+    }
+  }
+
+  private modelInfo(provider: string, model: string, known?: TraeRoute): LlmResolvedModelInfo {
     const info: LlmResolvedModelInfo = {
       provider,
       id: model,
@@ -420,11 +424,24 @@ export class TraeAdapter extends LlmAdapter {
       }
       if (!res.ok) {
         const detail = (await res.text()).slice(0, 400)
-        throw new LlmError(`Trae llm_raw_chat HTTP ${res.status}${detail ? `：${detail}` : ''}`, httpCode(res.status, detail), { status: res.status })
+        throw LlmError.fromFailure({
+          message: `Trae llm_raw_chat HTTP ${res.status}${detail ? `：${detail}` : ''}`,
+          code: httpCode(res.status, detail), status: res.status,
+        })
       }
-      if (!res.body) throw new LlmError('Trae 返回了空响应体', 'PROVIDER_PROTOCOL_ERROR')
+      if (!res.body) throw LlmError.fromFailure({ message: 'Trae 返回了空响应体', code: 'PROVIDER_PROTOCOL_ERROR' })
       yield* traeEvents(res.body)
       return
+    }
+  }
+
+  /** Keep the host's image projection and the bytes sent to Trae in sync. */
+  override imageRequestTarget(_provider: string, _model: string, _image: ImageAttachmentRef): ImageRequestTarget {
+    return {
+      width: REQUEST_IMAGE_LONG_EDGE,
+      height: REQUEST_IMAGE_LONG_EDGE,
+      maxImageBytes: REQUEST_IMAGE_MAX_BYTES,
+      imageTargetBytes: REQUEST_IMAGE_MAX_BYTES,
     }
   }
 
@@ -441,7 +458,7 @@ export class TraeAdapter extends LlmAdapter {
     for (const ref of imageRefs(options)) {
       if (map.has(ref.attachmentId)) continue
       try {
-        const target = { width: REQUEST_IMAGE_LONG_EDGE, height: REQUEST_IMAGE_LONG_EDGE, maxBytes: REQUEST_IMAGE_MAX_BYTES }
+        const target = this.imageRequestTarget(options.provider, options.model, ref)
         const version = await attachments.readImageRequest(ref, target, signal)
         map.set(ref.attachmentId, `data:${version.mediaType};base64,${Buffer.from(version.data).toString('base64')}`)
       } catch (error) {
@@ -499,7 +516,7 @@ export class TraeAdapter extends LlmAdapter {
    */
   async complete(model: string, system: string, user: string, signal: AbortSignal): Promise<string> {
     const route = (await this.catalog(signal)).find(model)
-    if (!route) throw new LlmError(`Trae：未知模型「${model}」`, 'MODEL_NOT_FOUND')
+    if (!route) throw LlmError.fromFailure({ message: `Trae：未知模型「${model}」`, code: 'MODEL_NOT_FOUND' })
     const messages = [
       { role: 'system', content: [{ type: 'text', text: system }] },
       { role: 'user', content: [{ type: 'text', text: user }] },
@@ -511,24 +528,32 @@ export class TraeAdapter extends LlmAdapter {
       if (ev.event === 'output' && typeof ev.data.response === 'string') text += ev.data.response
       else if (ev.event === 'error' || ev.event === 'biz_error') error ??= ev.data
     }
-    if (!text && error) throw new LlmError(`Trae：${upstreamMessage(error)}`, classify(error).code)
+    if (!text && error) throw LlmError.fromFailure({ message: `Trae：${upstreamMessage(error)}`, code: classify(error).code })
     return text
   }
 
   async *stream(options: GenerateOptions): AsyncIterable<StreamChunk> {
-    const catalog = await this.catalog(options.signal)
+    yield* this.streamWithCatalog(options, await this.catalog(options.signal))
+  }
+
+  private async *streamWithCatalog(options: GenerateOptions, catalog: CatalogSnapshot): AsyncIterable<StreamChunk> {
+    options.signal?.throwIfAborted()
     const route = catalog.find(options.model)
     if (!route) {
-      throw new LlmError(`Trae：未知模型「${options.model}」。可用：${catalog.routes.map(r => r.id).join('、')}`, 'MODEL_NOT_FOUND')
+      throw LlmError.fromFailure({
+        message: `Trae：未知模型「${options.model}」。可用：${catalog.routes.map(r => r.id).join('、')}`,
+        code: 'MODEL_NOT_FOUND',
+      })
     }
     const effort = effortFor(route, options.reasoningEffort ? String(options.reasoningEffort) : undefined)
     // One upstream conversation per model variant and thinking level, not per
     // harness session: upstream binds a conversation to the model it started
     // on, so a switch that keeps the id is simply not honoured (wire.ts).
-    const session = conversationUuid(options.sessionId ? String(options.sessionId) : undefined, route.key, effort)
-    // Only the agent loop's own requests carry tools; title, compaction and
-    // other side requests in the same session neither start nor end a turn.
-    const mainLoop = options.sessionId !== undefined && options.purpose === undefined && (options.tools?.length ?? 0) > 0
+    // DSH compaction may carry the chat's tools. Conversely, a loop request
+    // can have none. Projection may copy the envelope and lose its loop marker.
+    const mainLoop = options.sessionId !== undefined && options.purpose === undefined
+      && (isAgentLoopRequest(options) || (options.tools?.length ?? 0) > 0)
+    const session = conversationUuid(mainLoop ? String(options.sessionId) : undefined, route.key, effort)
     if (mainLoop) {
       this.opts.onTurnStart?.(String(options.sessionId))
       this.noteVariant(String(options.sessionId), route, effort, session)
@@ -536,8 +561,12 @@ export class TraeAdapter extends LlmAdapter {
     // Text-only routes keep the [image omitted] note even if an image slipped
     // through: upstream answers a text-only model handed an image with
     // `1210:messages.content.type 参数非法` wrapped in a fake rate-limit error.
-    const images = route.multimodal ? await this.prepareImages(options, options.signal) : undefined
-    const messages = toTraeMessages(options, images).map(m => ({
+    // Offload applies to each occurrence, before deduplicating retained bytes.
+    // Keep the original request for transcript and suggestion processing.
+    const history = projectOffloadedImages(options.messages, ref => offloadedImageText(ref, this.opts.resolveImageAccess?.(ref)))
+    const request = { ...options, messages: [...history] }
+    const images = route.multimodal ? await this.prepareImages(request, options.signal) : undefined
+    const messages = toTraeMessages(request, images).map(m => ({
       role: m.role,
       content: wireContent(m),
       ...m.tool_calls?.length ? { tool_calls: m.tool_calls } : {},
@@ -680,10 +709,10 @@ export class TraeAdapter extends LlmAdapter {
         }
         const verdict = error ? classify(error) : { code: 'EMPTY_RESPONSE', retryable: true }
         if (!verdict.retryable || attempt === attempts - 1) {
-          throw new LlmError(
-            error ? `Trae：${upstreamMessage(error)}` : 'Trae：上游这一轮没有返回任何内容（不是拒绝，属上游故障），请重试。',
-            verdict.code,
-          )
+          throw LlmError.fromFailure({
+            message: error ? `Trae：${upstreamMessage(error)}` : 'Trae：上游这一轮没有返回任何内容（不是拒绝，属上游故障），请重试。',
+            code: verdict.code,
+          })
         }
         this.opts.logger.warn(`dsh-trae2api: empty/transient turn on ${route.id}; retrying`)
         await sleep(1000 * (attempt + 1))

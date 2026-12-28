@@ -28,6 +28,7 @@
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { readFile } from 'node:fs/promises'
+import { isDeepStrictEqual } from 'node:util'
 import {
   indexRoutes,
   TRAE_MODELS,
@@ -118,8 +119,9 @@ function array(value: unknown): unknown[] {
 }
 
 function positive(value: unknown): number | undefined {
+  if (typeof value !== 'string' && typeof value !== 'number') return undefined
   const n = Number(value)
-  return Number.isFinite(n) && n > 0 ? n : undefined
+  return Number.isSafeInteger(n) && n > 0 ? n : undefined
 }
 
 /** Image support for a model the built-in table already describes. */
@@ -162,7 +164,7 @@ export function parseDetailParams(payload: unknown, functions?: readonly string[
   const seen = new Set<string>()
   for (const { fn, config } of configs) {
     if (!config) continue
-    const configName = typeof config.config_name === 'string' ? config.config_name : ''
+    const configName = typeof config.config_name === 'string' ? config.config_name.trim() : ''
     if (!configName || NOT_MODELS.has(configName)) continue
     if (config.config_switch === false || config.is_invisible_to_user === true) continue
     // Already described by a higher-priority function; the spelling that
@@ -186,13 +188,13 @@ export function parseDetailParams(payload: unknown, functions?: readonly string[
       : array(reasoning.options).map(option => asEffort(record(option)?.level ?? option)).filter((e): e is TraeEffort => !!e)
     const defaultEffort = asEffort(reasoning.default_level)
 
-    const id = typeof display.display_name === 'string' && display.display_name ? display.display_name : configName
+    const id = typeof display.display_name === 'string' && display.display_name.trim() || configName
     const model: TraeModel = {
       id,
       configName,
       key: standardKey,
       contextWindow: standardWindow,
-      efforts,
+      efforts: [...new Set(efforts)],
       ...defaultEffort && efforts.includes(defaultEffort) ? { defaultEffort } : {},
       multimodal: display.multimodal === true,
       ...positive(standard?.max_tokens) !== undefined ? { outputTokens: positive(standard?.max_tokens)! } : {},
@@ -230,7 +232,7 @@ export function parseModelsCache(payload: unknown): TraeModel[] {
     if (!entry) continue
     if (entry.visibility !== undefined && entry.visibility !== 'list') continue
     if (entry.supported_in_api === false) continue
-    const configName = typeof entry.config_name === 'string' ? entry.config_name : ''
+    const configName = typeof entry.config_name === 'string' ? entry.config_name.trim() : ''
     const business = record(entry.business_metadata) ?? {}
     const variants = record(business.variants) ?? {}
     const standardKey = typeof variants.standard_key === 'string' ? variants.standard_key : ''
@@ -253,11 +255,11 @@ export function parseModelsCache(payload: unknown): TraeModel[] {
     const maxWindow = positive(variants.max_context_window) ?? positive(entry.max_context_window)
 
     const model: TraeModel = {
-      id: typeof entry.slug === 'string' && entry.slug ? entry.slug : configName,
+      id: typeof entry.slug === 'string' && entry.slug.trim() || configName,
       configName,
       key: standardKey,
       contextWindow: standardWindow,
-      efforts,
+      efforts: [...new Set(efforts)],
       ...defaultEffort && efforts.includes(defaultEffort) ? { defaultEffort } : {},
       // `input_modalities` says ["text","image"] for every model, so it cannot
       // be read as a capability; a model the built-in table knows keeps its
@@ -287,8 +289,18 @@ export interface CatalogSnapshot {
 }
 
 function snapshot(models: readonly TraeModel[], origin: CatalogOrigin, at: number, note?: string): CatalogSnapshot {
-  const routes = toRoutes(models)
-  const index = indexRoutes(models, routes)
+  // DSH rejects the entire provider for one repeated picker id. Preserve the
+  // preferred spelling and use the next config's own name for a collision.
+  const ids = new Set<string>()
+  const unique: TraeModel[] = []
+  for (const model of models) {
+    const id = ids.has(model.id.toLowerCase()) ? model.configName : model.id
+    if (ids.has(id.toLowerCase())) continue
+    ids.add(id.toLowerCase())
+    unique.push(id === model.id ? model : { ...model, id })
+  }
+  const routes = toRoutes(unique)
+  const index = indexRoutes(unique, routes)
   return {
     routes,
     origin,
@@ -344,6 +356,8 @@ export interface CatalogOptions {
    * refresh lands for the next caller.
    */
   staleWaitMs?: number
+  /** Invalidate the host picker only when the advertised routes changed. */
+  onModelsChanged?: () => void
   logger?: { info(...a: unknown[]): void; warn(...a: unknown[]): void }
 }
 
@@ -448,6 +462,8 @@ export class TraeCatalog {
   refresh(force = false): Promise<CatalogSnapshot> {
     if (this.inflight && !force) return this.inflight
     const attempt = this.load().then(({ next, retryIn }) => {
+      if (this.inflight !== attempt) return this.current
+      const previous = this.current
       if (next) this.current = next
       // An upstream list, new or kept from an earlier refresh, is served until
       // it goes stale; a fallback is asked again once its (shorter) cooldown is
@@ -455,6 +471,10 @@ export class TraeCatalog {
       this.retryAt = this.current.origin === 'upstream'
         ? Date.now() + (this.opts.staleAfterMs ?? STALE_AFTER_MS)
         : retryIn === undefined ? Infinity : Date.now() + retryIn
+      if (!isDeepStrictEqual(previous.routes, this.current.routes)) {
+        try { this.opts.onModelsChanged?.() }
+        catch (error) { this.opts.logger?.warn('dsh-trae2api: 模型列表更新通知失败', error) }
+      }
       return this.current
     }).finally(() => {
       if (this.inflight === attempt) this.inflight = undefined
@@ -465,6 +485,7 @@ export class TraeCatalog {
 
   /** Next `ready()` asks again (the PAT changed, so the old answer may be wrong). */
   reset(): void {
+    this.current = BUILTIN_SNAPSHOT
     this.retryAt = undefined
     this.inflight = undefined
   }

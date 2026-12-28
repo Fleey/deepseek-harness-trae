@@ -168,16 +168,27 @@ export class TraeAuth {
         'MISSING_CREDENTIAL',
       )
     }
-    if (secret !== this.sessionSecret) this.reset()
+    // Catalog discovery, quota and the settings card can all ask at startup.
+    // Associate the pending exchange with its PAT before the first response.
+    if (secret !== this.sessionSecret) {
+      this.reset()
+      this.sessionSecret = secret
+    }
     const fresh = this.session && this.session.expiresAt - REFRESH_SKEW_MS > Date.now()
     if (!force && fresh) return this.session!
     if (!force && this.pending) return this.pending
     const pending = this.obtain(secret).then(
       (session) => {
-        if (this.pending === pending) { this.session = session; this.sessionSecret = secret; this.pending = undefined }
+        if (this.pending === pending) { this.session = session; this.pending = undefined }
         return session
       },
-      (error: unknown) => { if (this.pending === pending) this.pending = undefined; throw error },
+      (error: unknown) => {
+        if (this.pending === pending) {
+          this.pending = undefined
+          if (!this.session) this.sessionSecret = undefined
+        }
+        throw error
+      },
     )
     this.pending = pending
     return pending
@@ -213,7 +224,9 @@ export class TraeAuth {
     if (!res.ok || !found.token) {
       const detail = found.error ?? text.slice(0, 300)
       const failure = exchangeFailure(this.opts.host, res.status, detail, found.code)
-      throw new LlmError(failure.message, failure.auth ? 'AUTH' : httpCode(res.status, detail), { status: res.status })
+      throw LlmError.fromFailure({
+        message: failure.message, code: failure.auth ? 'AUTH' : httpCode(res.status, detail), status: res.status,
+      })
     }
     return sessionFromToken(found.token, found.expiry)
   }

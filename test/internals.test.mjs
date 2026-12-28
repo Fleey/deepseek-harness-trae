@@ -1,6 +1,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
+import { markAgentLoopRequest } from '@deepseek-ai/dsh-llm'
 import {
   TRAE_MODELS, TRAE_ROUTES, findModel, toRoutes,
   parseDetailParams, parseModelsCache, TraeCatalog,
@@ -369,6 +370,54 @@ test('catalog store: what never asks upstream is settled at once, and a failed r
   assert.equal(fetches, 3)
 })
 
+test('catalog: a previous credential or superseded fetch cannot overwrite a newer list', async () => {
+  const pending = []
+  const catalog = new TraeCatalog({ mode: 'upstream', fetchUpstream: () => new Promise(resolve => pending.push(resolve)) })
+  const old = catalog.ready()
+  catalog.reset()
+  const current = catalog.ready()
+  const entry = fixture('detail_param.json')
+  pending[1](entry)
+  const actual = await current
+  pending[0](entry)
+  assert.equal(await old, actual)
+  assert.equal(catalog.snapshot, actual)
+  catalog.reset()
+  assert.equal(catalog.snapshot.origin, 'builtin', 'changing accounts clears the previous catalog')
+})
+
+test('adapter: cancelled model lookup leaves the shared refresh alive and prepared calls keep their catalog', async () => {
+  const { TraeAdapter } = await import('../lib/testing.mjs')
+  let finishRefresh
+  const catalog = new TraeCatalog({ mode: 'upstream', fetchUpstream: () => new Promise(resolve => { finishRefresh = resolve }) })
+  const adapter = new TraeAdapter({
+    displayName: 'Trae', host: 'https://example.invalid', identity: {}, auth: stubAuth(), catalog,
+    readTimeoutMs: 1000, emptyRetries: 0, loopGuardChars: 600, logger: { info() {}, warn() {} },
+  })
+  const controller = new AbortController()
+  const lookup = adapter.resolveModel('trae', 'GLM-5.3', controller.signal)
+  const pending = catalog.ready()
+  controller.abort()
+  finishRefresh(fixture('detail_param.json'))
+  await assert.rejects(lookup, { name: 'AbortError' })
+  assert.equal((await pending).origin, 'upstream')
+  await assert.rejects(adapter.resolveModel('trae', 'GLM-5.3', controller.signal), { name: 'AbortError' })
+
+  const model = 'DeepSeek-V4-Flash 正式版'
+  const call = await adapter.prepareCall('trae', model)
+  const update = catalog.refresh(true)
+  const changed = fixture('detail_param.json')
+  changed.function_configs[0].config_info_list = changed.function_configs[0].config_info_list.slice(0, 1)
+  finishRefresh(changed)
+  assert.equal((await update).find(model), undefined)
+  const stub = stubFetch(() => sse([['output', { response: 'ok' }]]))
+  try {
+    await drain(call.stream(turnOptions({ provider: 'trae', model })))
+    assert.equal(stub.calls.length, 1)
+    await assert.rejects(drain(adapter.stream(turnOptions({ model }))), { code: 'MODEL_NOT_FOUND' })
+  } finally { stub.restore() }
+})
+
 test('catalog store: a hung upstream never holds the turn or the stop button', async () => {
   // The store's own timers are unref'd so a pending refresh cannot delay a
   // process exit; this keeps the loop alive for the duration of the test.
@@ -461,6 +510,12 @@ test('message translation: images ride user messages as image_url parts, tool re
   const degradedUser = degraded.find(m => m.role === 'user')
   assert.equal(degradedUser.images, undefined)
   assert.ok(degradedUser.content.some(p => p.text?.includes('image omitted')))
+
+  // One unreadable image must not disappear silently beside a valid one.
+  options.messages[0].content.push({ type: 'image', attachment: { attachmentId: 'sha256:missing' } })
+  const [mixed] = toTraeMessages(options, new Map([['sha256:aaa', 'data:image/png;base64,QUJD']]))
+  assert.deepEqual(mixed.images, user.images)
+  assert.equal(mixed.content[0].text, '看这张图\n\n[image omitted]')
 })
 
 test('repairToolHistory: orphan result demoted, unanswered call folded to prose', () => {
@@ -617,6 +672,29 @@ test('decodeJwt / parseExpiry read the token the way the gateway returns it', ()
   assert.equal(parseExpiry('2026-10-27T04:52:19.742Z'), Date.parse('2026-10-27T04:52:19.742Z'))
 })
 
+test('PAT: concurrent catalog, settings and quota lookups share only the same credential exchange', async t => {
+  const { TraeAuth } = await import('../lib/testing.mjs')
+  let secret = 'test-one'
+  const pending = []
+  t.mock.method(globalThis, 'fetch', async () => new Promise(resolve => pending.push(token => {
+    resolve(Response.json({ Token: `test-access-token-for-${token}` }))
+  })))
+  const auth = new TraeAuth({ host: 'https://example.invalid', clientId: 'c', userAgent: 'ua', readSecret: async () => secret })
+  const previous = Promise.all([auth.get(), auth.get(), auth.get()])
+  await Promise.resolve()
+  assert.equal(pending.length, 1)
+  secret = 'test-two'
+  const latest = auth.get()
+  await Promise.resolve()
+  assert.equal(pending.length, 2)
+  pending[1]('two')
+  assert.equal((await latest).token, 'test-access-token-for-two')
+  pending[0]('one')
+  assert.deepEqual((await previous).map(s => s.token), Array(3).fill('test-access-token-for-one'))
+  assert.equal(auth.current.token, 'test-access-token-for-two')
+  assert.equal(await auth.get(), auth.current)
+})
+
 test('PAT exchange failures name the host that answered, and 30021 is not blamed on the PAT', async () => {
   const { exchangeFailure, TraeAuth, TRAE_HOST } = await import('../lib/testing.mjs')
   // The measured private-deployment case: HTTP 200, code 30021, nothing about tokens.
@@ -640,7 +718,8 @@ test('PAT exchange failures name the host that answered, and 30021 is not blamed
   try {
     const auth = new TraeAuth({ host: TRAE_HOST, clientId: 'c', userAgent: 'ua', readSecret: async () => 'pat-xxxxxxxxxxxxxxxx' })
     await assert.rejects(auth.get(), (error) => {
-      assert.notEqual(error.code, 'AUTH')
+      assert.equal(error.code, 'PROVIDER_HTTP_ERROR')
+      assert.equal(error.failure.status, 200)
       assert.match(error.message, /HTTP 200）：30021: 网络异常。当前请求 https:\/\/api\.enterprise\.trae\.cn，它不受理这个令牌/)
       return true
     })
@@ -1089,8 +1168,13 @@ async function drain(iterable) { for await (const _ of iterable) { /* consume */
 
 test('suggestions: prompt carries the recent user messages and the answer', async () => {
   const { suggestPrompt } = await import('../lib/testing.mjs')
-  const prompt = suggestPrompt({ options: turnOptions(), answer: 'Build fixed. Want me to run the tests?' })
+  const options = turnOptions()
+  for (const kind of ['time-context', 'environment', 'session-reference']) {
+    options.messages.push({ role: 'user', source: { kind }, content: [{ type: 'text', text: 'internal context' }] })
+  }
+  const prompt = suggestPrompt({ options, answer: 'Build fixed. Want me to run the tests?' })
   assert.match(prompt, /first ask[\s\S]*fix the build[\s\S]*Want me to run the tests\?/)
+  assert.doesNotMatch(prompt, /internal context/)
 })
 
 test('suggestions: the prompt\'s worked example is two cards and survives the parser as it is', async () => {
@@ -1333,6 +1417,23 @@ test('suggestions: no cards right after the host\'s own ask dialog, but later st
   assert.equal((await store.get('s1', 1000)).cards.length, 1)
 })
 
+test('adapter: DSH receives the provider failure code and HTTP status', async () => {
+  const { TraeAdapter } = await import('../lib/testing.mjs')
+  const adapter = new TraeAdapter({
+    displayName: 'Trae', host: 'https://example.invalid', identity: {}, auth: stubAuth(),
+    readTimeoutMs: 1000, emptyRetries: 0, loopGuardChars: 600,
+    logger: { info() {}, warn() {} },
+  })
+  const stub = stubFetch(() => new Response('bad parameter', { status: 400 }))
+  try {
+    await assert.rejects(drain(adapter.stream(turnOptions())), {
+      code: 'PROVIDER_HTTP_ERROR', failure: { code: 'PROVIDER_HTTP_ERROR', status: 400, message: 'Trae llm_raw_chat HTTP 400：bad parameter' },
+    })
+    await assert.rejects(drain(adapter.stream(turnOptions({ model: 'unknown' }))), { code: 'MODEL_NOT_FOUND' })
+    assert.equal(stub.calls.length, 1)
+  } finally { stub.restore() }
+})
+
 test('adapter: only a main-loop turn that ends in prose reports itself; complete() is a tool-less side call', async () => {
   const { TraeAdapter } = await import('../lib/testing.mjs')
   const started = []
@@ -1351,9 +1452,16 @@ test('adapter: only a main-loop turn that ends in prose reports itself; complete
     await drain(adapter.stream(turnOptions()))
     // A side request (no tools, e.g. a title) neither starts nor ends a turn.
     await drain(adapter.stream(turnOptions({ tools: [] })))
+    // Compaction can carry the same tools and session ID as the chat.
+    await drain(adapter.stream(turnOptions({ purpose: 'compaction' })))
+    const [chat, title, summary] = stub.calls.map(c => JSON.parse(c.body).conversation_id)
+    assert.notEqual(chat, title)
+    assert.notEqual(chat, summary)
+    await drain(adapter.stream(markAgentLoopRequest(turnOptions({ tools: [] }))))
+    assert.equal(JSON.parse(stub.calls.at(-1).body).conversation_id, chat)
   } finally { stub.restore() }
-  assert.deepEqual(started, ['s1'])
-  assert.equal(ended.length, 1)
+  assert.deepEqual(started, ['s1', 's1'])
+  assert.equal(ended.length, 2)
   assert.equal(ended[0].sessionId, 's1')
   assert.equal(ended[0].model, 'GLM-5.3')
   assert.equal(ended[0].answer, 'All fixed.')
@@ -1361,7 +1469,7 @@ test('adapter: only a main-loop turn that ends in prose reports itself; complete
   // A turn that calls a tool is not over yet.
   stub = stubFetch(() => sse([['output', { tool_calls: [{ index: 0, id: 'c1', function: { name: 'bash', arguments: '{}' } }] }]]))
   try { await drain(adapter.stream(turnOptions())) } finally { stub.restore() }
-  assert.equal(ended.length, 1)
+  assert.equal(ended.length, 2)
 
   stub = stubFetch(() => sse([['output', { reasoning_content: 'thinking', response: 'run ' }], ['output', { response: 'the tests' }]]))
   let text

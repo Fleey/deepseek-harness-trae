@@ -2,7 +2,12 @@
 // SSE decoding, the repetition guard, and the text tool-call sniffer.
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { readFileSync } from 'node:fs'
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { Context } from '@deepseek-ai/cordis'
+import { LocalAttachmentStore } from '@deepseek-ai/dsh-attachment-local'
+import { attributionHeaders, LlmRuntime, offloadedImageText } from '@deepseek-ai/dsh-llm'
 import * as plugin from '../lib/index.js'
 
 test('config: only the PAT reference is user-facing, with a built-in default', () => {
@@ -80,6 +85,109 @@ test('shipped bundle: hard-coded windows and thinking levels reach the agent loo
   assert.deepEqual(kimi.reasoning.efforts.map(e => e.id), ['light', 'high', 'extra_high'])
   assert.equal(kimi.reasoning.defaultEffort, 'extra_high')
   assert.equal((await adapter.resolveModel('trae', 'MiniMax-M3')).reasoning, undefined)
+})
+
+test('shipped bundle: DSH projects uploaded images into the Trae request (#29)', async t => {
+  const dshHome = mkdtempSync(join(tmpdir(), 'trae-images-'))
+  const ctx = new Context()
+  t.after(async () => {
+    await ctx.fiber.dispose()
+    rmSync(dshHome, { recursive: true, force: true })
+  })
+  const requests = []
+  t.mock.method(globalThis, 'fetch', async (_url, init) => {
+    assert.ok(init.headers['user-agent'].includes(attributionHeaders()['user-agent']))
+    requests.push(JSON.parse(init.body))
+    return new Response('event: output\ndata: {"response":"ok"}\n\n')
+  })
+  ctx.provide('credentials', { resolve: async () => ({ value: 'eyJhbGciOiJIUzI1NiJ9.eyJleHAiOjQxMDI0NDQ4MDB9.c2ln' }) })
+  await ctx.plugin(LlmRuntime)
+  await ctx.plugin(LocalAttachmentStore, { dshHome })
+  await ctx.plugin(plugin, { catalogSource: 'builtin', host: 'https://example.invalid', suggestions: false })
+  const attachments = ctx.get('attachments')
+  const llm = ctx.get('llm')
+  // A 2048×4 PNG forces a resize. The real store validates both byte limits.
+  const data = Buffer.from('iVBORw0KGgoAAAANSUhEUgAACAAAAAAECAMAAAAtBy9zAAAAA1BMVEUAgACc+aWRAAAACXBIWXMAAAPoAAAD6AG1e1JrAAAAH0lEQVRoge3BAQ0AAADCoPdPbQ8HFAAAAAAAAADQgQEgBAABwCjP+QAAAABJRU5ErkJggg==', 'base64')
+  const attachment = await attachments.saveImage({ data, mediaType: 'image/png' })
+  const text = { type: 'text', text: '看图' }
+  const messages = [{ role: 'user', content: [text, { type: 'image', attachment }] }]
+  const send = async (model, history = messages) => {
+    const count = requests.length
+    for await (const chunk of llm.stream({ provider: 'trae', model, messages: history })) {
+      if (chunk.type === 'finish') assert.equal(chunk.reason.kind, 'stop')
+    }
+    assert.equal(requests.length, count + 1)
+    return requests.at(-1).messages[0].content
+  }
+  const model = 'GLM-5.3-Flash'
+  const content = await send(model)
+  assert.deepEqual(content.map(part => part.type), ['text', 'image_url'])
+  const target = llm.imageRequestTarget('trae', model, attachment)
+  assert.deepEqual(target, { width: 1024, height: 1024, maxImageBytes: 2097152, imageTargetBytes: 2097152 })
+  const image = await attachments.readImageRequest(attachment, target)
+  assert.deepEqual([image.width, image.height], [1024, 2])
+  const url = `data:${image.mediaType};base64,${Buffer.from(image.data).toString('base64')}`
+  assert.deepEqual(content, [text, { type: 'image_url', image_url: { url } }])
+  const textOnly = await send('GLM-5.3')
+  assert.deepEqual(textOnly.map(part => part.type), ['text'])
+  assert.match(textOnly[0].text, /image omitted/)
+
+  // DSH offloads individual occurrences. An earlier copy of the same image
+  // can be omitted even when a later copy is retained in the same request.
+  const imageBlock = messages[0].content[1]
+  const omitted = Object.freeze({ ...imageBlock, offloaded: true })
+  const readImage = t.mock.method(attachments, 'readImageRequest')
+  const note = { type: 'text', text: offloadedImageText(attachment) }
+  assert.deepEqual(await send(model, [{ role: 'user', content: [omitted] }]), [note])
+  assert.equal(readImage.mock.callCount(), 0)
+  assert.deepEqual(await send(model, [{ role: 'user', content: [omitted, imageBlock] }]), [note, content[1]])
+  assert.equal(readImage.mock.callCount(), 1)
+  ctx.provide('fs', { processPathFromHostPath: () => '/workspace/readonly/example.png' })
+  const mapped = offloadedImageText(attachment, { readonlyPath: '/workspace/readonly/example.png' })
+  assert.deepEqual(await send(model, [{ role: 'user', content: [omitted] }]), [{ type: 'text', text: mapped }])
+  assert.equal(readImage.mock.callCount(), 1)
+})
+
+test('shipped bundle: DSH can list and resolve models despite duplicate names and bad upstream limits', async t => {
+  const ctx = new Context()
+  t.after(() => ctx.fiber.dispose())
+  const events = []
+  ctx.on('llm/models-updated', provider => { events.push(provider) })
+  const entry = (config_name, display_name, multimodal = false) => ({
+    config_name,
+    display_config: { display_name, multimodal },
+    context_window_tokens: { dev: 1.5 },
+    reasoning_effort_config: { default_level: 'high', options: ['high', 'high'] },
+    model_detail_list: [{ model_name: `${config_name}__dev`, prompt_max_tokens: true, max_tokens: '0.75' }],
+  })
+  let calls = 0
+  t.mock.method(globalThis, 'fetch', async () => {
+    calls++
+    return Response.json({ function_configs: [{ function: 'chat', config_info_list: [
+      entry('primary', 'Shared', true), entry('second', 'Shared'), entry('Shared', 'Another'), entry('last', '   '),
+    ] }] })
+  })
+  ctx.provide('credentials', { resolve: async () => ({ value: 'eyJhbGciOiJIUzI1NiJ9.eyJleHAiOjQxMDI0NDQ4MDB9.c2ln' }) })
+  await ctx.plugin(LlmRuntime)
+  await ctx.plugin(plugin, { host: 'https://example.invalid', catalogSource: 'upstream' })
+  const llm = ctx.get('llm')
+  const models = await llm.listModels('trae')
+  assert.deepEqual(models.map(m => m.id), ['Shared', 'second', 'Another', 'last'])
+  assert.deepEqual(events, ['trae'])
+  for (const model of models) {
+    const info = await llm.resolveModelInfo('trae', model.id)
+    assert.equal(info.name, model.name, 'a config alias must not mask another picker id')
+    assert.deepEqual(info.inputModalities, model.inputModalities)
+    assert.equal(info.context.contextWindow, 200_000)
+    assert.ok(Number.isSafeInteger(info.defaultMaxTokens) && info.defaultMaxTokens > 0)
+    assert.deepEqual(info.reasoning.efforts.map(e => e.id), ['high'])
+  }
+  ctx.emit('loader/volatile-update')
+  await llm.listModels('trae')
+  assert.equal(calls, 1, 'unrelated volatile settings do not invalidate the model list')
+  ctx.emit('credentials/reference-updated', 'TRAE_PAT')
+  await llm.listModels('trae')
+  assert.equal(calls, 2)
 })
 
 test('apply serves the remaining quota on a login-gated Connection route', async () => {
@@ -217,8 +325,10 @@ test('deployment route: a save goes through configEditor, and a refusal comes ba
 
 test('apply serves the model catalog, refreshed from Trae on request', async () => {
   const routes = new Map()
+  const events = []
   const ctx = {
     logger: { info() {}, warn() {} },
+    emit: (...args) => events.push(args),
     effect() {}, on() {},
     get: (name) => name === 'credentials' ? { resolve: async () => ({ value: 'eyJhbGciOiJIUzI1NiJ9.eyJleHAiOjQxMDI0NDQ4MDB9.c2ln' }) } : undefined,
     inject: (deps, cb) => {
@@ -273,11 +383,13 @@ test('apply serves the model catalog, refreshed from Trae on request', async () 
     assert.equal(asked.length, 1)
     assert.deepEqual(plugin.Config({}).catalogFunctions, ['chat'])
     assert.equal(asked[0].headers['x-ide-version-code'], '20260908')
+    assert.ok(asked[0].headers['user-agent'].includes(attributionHeaders()['user-agent']))
     assert.match(asked[0].headers.authorization, /^Cloud-IDE-JWT eyJ/)
     assert.deepEqual(JSON.parse(asked[0].body).functions, ['chat'])
     // `?refresh` is the manual path and does ask again.
     await route.fetch(new Request('http://127.0.0.1/api/dsh-trae2api/catalog?refresh=1'))
     assert.equal(seen.filter(c => c.url.endsWith('/api/ide/v1/batch_get_detail_param')).length, 2)
+    assert.deepEqual(events, [['llm/models-updated', 'trae']], 'unchanged models do not trigger another refresh')
   } finally { globalThis.fetch = original }
 })
 
@@ -797,10 +909,18 @@ test('share route: files a session wrote are offered, and one is shared as a pag
   writeFileSync(report, '# Weekly\n\nAll good.\n')
   const routes = new Map()
   const adapters = {}
+  let live = true
+  let host
+  const services = {
+    sessions: { get: id => live && id === 's1' ? { id } : undefined },
+    workingDirectory: { host: () => host },
+    workspaceFiles: { scopeOf: async () => ({ roots: [{ host: { kind: host ? 'exec-host' : 'local' } }] }) },
+    credentials: { resolve: async () => ({ value: 'eyJhbGciOiJIUzI1NiJ9.eyJleHAiOjQxMDI0NDQ4MDB9.c2ln' }) },
+  }
   const ctx = {
     logger: { info() {}, warn() {} },
     effect() {}, on() {},
-    get: (name) => name === 'credentials' ? { resolve: async () => ({ value: 'eyJhbGciOiJIUzI1NiJ9.eyJleHAiOjQxMDI0NDQ4MDB9.c2ln' }) } : undefined,
+    get: name => services[name],
     inject: (deps, cb) => {
       if (deps.includes('connection')) cb({ connection: { fetch: { register: (route) => { routes.set(route.path, route) } } } })
     },
@@ -838,6 +958,19 @@ test('share route: files a session wrote are offered, and one is shared as a pag
     assert.deepEqual(files.value.map(f => [f.path, f.kind]), [[report, 'markdown']])
 
     seen.length = 0
+    // A stale local button can still be clicked after a move to SSH. Never
+    // open or upload the matching path on the machine running the plugin.
+    host = { id: 'ssh', cwd: dir }
+    for (live of [true, false]) {
+      const list = await route.fetch(new Request(`http://127.0.0.1${plugin.SHARE_ROUTE}?files=s1`))
+      assert.equal(list.status, 409)
+      const upload = await route.fetch(new Request(`http://127.0.0.1${plugin.SHARE_ROUTE}`, {
+        method: 'POST', body: JSON.stringify({ action: 'artifact', session: 's1', path: report }),
+      }))
+      assert.equal(upload.status, 409)
+      assert.deepEqual(seen, [])
+    }
+    host = undefined
     const res = await route.fetch(new Request(`http://127.0.0.1${plugin.SHARE_ROUTE}`, {
       method: 'POST', body: JSON.stringify({ action: 'artifact', session: 's1', path: report }),
     }))
@@ -849,6 +982,24 @@ test('share route: files a session wrote are offered, and one is shared as a pag
     // The list now says it is shared, so the button offers an update.
     const again = await (await route.fetch(new Request(`http://127.0.0.1${plugin.SHARE_ROUTE}?files=s1`))).json()
     assert.equal(again.value[0].shared.url, 'https://share.traecontent.cn/artifact/ART0000000000A')
+    // The 0.3 stored-session API only exposes workspaceRoot. A fresh local
+    // projection is required even when a matching file exists on disk.
+    services.workspaceFiles.scopeOf = async () => ({ workspaceRoot: dir })
+    let released = 0
+    const snapshot = { asOfSeq: 5, values: { workingDirectoryHost: null }, meta: {} }
+    services.sessionQuery = { observeSession: async () => ({
+      cursor: 5, projections: snapshot, [Symbol.dispose]() { released++ },
+    }) }
+    const listFiles = () => route.fetch(new Request(`http://127.0.0.1${plugin.SHARE_ROUTE}?files=s1`))
+    assert.equal((await listFiles()).status, 200)
+    snapshot.meta.workingDirectoryHost = { seq: 4 }
+    assert.equal((await listFiles()).status, 409)
+    snapshot.meta.workingDirectoryHost = { seq: 5, error: true }
+    assert.equal((await listFiles()).status, 409)
+    snapshot.meta = {}
+    snapshot.values.workingDirectoryHost = { id: 'ssh', cwd: dir }
+    assert.equal((await listFiles()).status, 409)
+    assert.equal(released, 4)
     // A file of the wrong kind is refused before anything is sent.
     seen.length = 0
     const refused = await route.fetch(new Request(`http://127.0.0.1${plugin.SHARE_ROUTE}`, {

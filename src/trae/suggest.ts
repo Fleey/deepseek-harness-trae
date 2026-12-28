@@ -15,6 +15,7 @@
 import { randomUUID } from 'node:crypto'
 import type { ContentBlock, GenerateOptions, RequestMessage } from '@deepseek-ai/dsh-llm'
 import type { CueEvent } from './cue.ts'
+import { isContextMessage } from './local-share.ts'
 
 /** One finished turn, as the adapter saw it. */
 export interface FinishedTurn {
@@ -233,7 +234,7 @@ export function suggestPrompt(turn: Pick<FinishedTurn, 'options' | 'answer'>): s
   const messages = turn.options.messages as readonly RequestMessage[]
   for (let i = messages.length - 1; i >= 0 && users.length < USER_TURNS; i--) {
     const message = messages[i]!
-    if (message.role !== 'user') continue
+    if (message.role !== 'user' || isContextMessage(message)) continue
     const text = textOf(message.content)
     if (text) users.unshift(clip(text, USER_CHARS))
   }

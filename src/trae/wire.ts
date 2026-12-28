@@ -47,11 +47,11 @@ export function wireContent(message: TraeMessage): (TraePart | TraeImagePart)[] 
  */
 export type TraeImages = ReadonlyMap<string, string>
 
-function textOf(content: readonly ContentBlock[], imageNote: boolean): string {
+function textOf(content: readonly ContentBlock[], imageNote: boolean, images?: TraeImages): string {
   const parts: string[] = []
   for (const block of content) {
     if (block.type === 'text') parts.push(block.text)
-    else if (block.type === 'image' && imageNote) parts.push('[image omitted]')
+    else if (block.type === 'image' && imageNote && !images?.has(block.attachment.attachmentId)) parts.push('[image omitted]')
   }
   return parts.join('\n\n')
 }
@@ -87,7 +87,7 @@ function rawMessages(options: GenerateOptions, images: TraeImages | undefined): 
         const imageParts = imagePartsOf(message.content, images)
         out.push({
           role: 'user',
-          content: parts(textOf(message.content, imageParts.length === 0)),
+          content: parts(textOf(message.content, true, images)),
           ...imageParts.length ? { images: imageParts } : {},
         })
         break

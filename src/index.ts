@@ -15,7 +15,7 @@
  */
 
 import type { Context, Volatile } from '@deepseek-ai/cordis'
-import type {} from '@deepseek-ai/dsh-llm'
+import { attributionHeaders, resolveImageAttachmentAccess } from '@deepseek-ai/dsh-llm'
 import Schema from '@deepseek-ai/schemastery'
 import { TraeAdapter, traeHeaders, type TraeIdentity } from './adapter.ts'
 import { CLI_CLIENT_ID, TRAE_HOST, TraeAuth } from './trae/auth.ts'
@@ -274,7 +274,7 @@ export function apply(ctx: Context, config: Config): void {
 
   const host = config.host.trim().replace(/\/+$/, '') || TRAE_HOST
   const consoleHost = consoleHostFor(host, config.consoleHost)
-  const userAgent = `codex_exec/${config.clientVersion} (dsh-trae2api) unknown (codex_exec; ${config.clientVersion})`
+  const userAgent = `codex_exec/${config.clientVersion} (dsh-trae2api) unknown (codex_exec; ${config.clientVersion}) ${attributionHeaders()['user-agent']}`
 
   /** A secret from dsh's credential store, falling back to the environment. */
   const readSecret = async (ref: string): Promise<string | undefined> => {
@@ -325,6 +325,7 @@ export function apply(ctx: Context, config: Config): void {
    */
   const catalog = new TraeCatalog({
     mode: config.catalogSource,
+    onModelsChanged: () => ctx.emit('llm/models-updated', config.provider),
     cacheFile: config.modelsCacheFile || MODELS_CACHE_FILE,
     functions: config.catalogFunctions.length > 0 ? config.catalogFunctions : [CHAT_FUNCTION],
     ...config.catalogSource === 'builtin' ? {} : {
@@ -350,6 +351,7 @@ export function apply(ctx: Context, config: Config): void {
     },
     logger,
   })
+  ctx.effect(() => () => catalog.reset())
 
   // The account as the IDE login sees it: user id for reports, privacy gate.
   const userInfo = new TraeUserInfo({ host: consoleHost, auth, userAgent })
@@ -376,6 +378,43 @@ export function apply(ctx: Context, config: Config): void {
   const transcripts = new TranscriptStore()
   /** Files shared as pages in this run: `${session}\u0000${path}` -> the link. */
   const artifactShares = new Map<string, { url: string; shareSessionId: string; at: number }>()
+  // packArtifact reads this machine's disk. Recheck the host even if the UI
+  // already checked it, as a session may have moved to SSH since rendering.
+  const localFilesAvailable = async (id: string, signal: AbortSignal): Promise<boolean> => {
+    const sessions = anyCtx.get('sessions') as { get(id: string): unknown } | undefined
+    const directory = anyCtx.get('workingDirectory') as { host(session: unknown): unknown } | undefined
+    const live = sessions?.get(id)
+    if (live && directory) return directory.host(live) === undefined
+    // For stored sessions, 0.4 resolves the authorized host from projections.
+    const files = anyCtx.get('workspaceFiles') as {
+      scopeOf(id: string, signal: AbortSignal): Promise<{ roots?: { host: { kind: string } }[]; workspaceRoot?: string } | undefined>
+    } | undefined
+    const scope = await files?.scopeOf(id, signal)
+    if (scope?.roots) return scope.roots.some(root => root.host.kind === 'local')
+    // 0.3 returns only workspaceRoot. Check the host at the stored session's
+    // current cursor, then release the observation without starting an agent.
+    if (!scope?.workspaceRoot) return false
+    const query = anyCtx.get('sessionQuery') as {
+      observeSession(id: string, options: { signal: AbortSignal }): Promise<Disposable & {
+        cursor: number
+        projections?: {
+          asOfSeq: number
+          values: { workingDirectoryHost?: unknown }
+          meta: { workingDirectoryHost?: { seq?: number; error?: boolean } }
+        }
+      }>
+    } | undefined
+    if (!query) return false
+    const observation = await query.observeSession(id, { signal })
+    try {
+      const snapshot = observation.projections
+      const meta = snapshot?.meta.workingDirectoryHost
+      return snapshot?.values.workingDirectoryHost === null && !meta?.error
+        && (meta?.seq ?? snapshot.asOfSeq) >= observation.cursor
+    } finally { observation[Symbol.dispose]() }
+  }
+  const unavailableFiles = () => Response.json({ ok: false, error: '请在本机运行的会话中分享文件。' }, { status: 409 })
+
   /**
    * Markdown / HTML files a session's tools wrote or presented, newest
    * mention last: `write` / `edit` carry `file_path`, `present` a `files[]`
@@ -424,12 +463,14 @@ export function apply(ctx: Context, config: Config): void {
     loopGuardChars: config.loopGuardChars,
     contextBudgetTokens: config.contextBudgetTokens,
     recoverTextToolCalls: config.recoverTextToolCalls,
-    // The attachment store that turns durable image references into request
-    // bytes; `ctx.get` throws when absent, so guard with optional chaining on
-    // the injected context (Desktop and Web both mount it; CLI-only setups
-    // degrade images to placeholder text instead).
-    resolveAttachments: () => {
-      try { return anyCtx.get('attachments') as import('./adapter.ts').AttachmentStoreLike | undefined } catch { return undefined }
+    // Optional on hosts that only support text. Resolve per request after reloads.
+    resolveAttachments: () => ctx.get('attachments'),
+    resolveImageAccess: (ref) => {
+      const attachments = ctx.get('attachments')
+      const fs = anyCtx.get('fs') as { processPathFromHostPath(path: string): string | undefined } | undefined
+      if (!attachments || !fs) return undefined
+      try { return resolveImageAttachmentAccess(attachments, path => fs.processPathFromHostPath(path), ref) }
+      catch { return undefined } // Invalid historical references still get a placeholder.
     },
     onTurnStart: (sessionId: string) => { suggestions.turnStarted(sessionId) },
     onTurnEnd: (turn) => {
@@ -508,14 +549,34 @@ export function apply(ctx: Context, config: Config): void {
     return ''
   }
 
-  // A PAT saved from the UI changes no config field; drop the cached JWT.
+  const resetPat = (): void => {
+    auth.reset()
+    quota.reset()
+    userInfo.reset()
+    catalog.reset()
+    for (const client of shareClients.values()) client.reset()
+  }
+  // Both the credential value and the configured reference can change. Avoid
+  // invalidating the whole provider on unrelated volatile setting updates.
+  let patRef = config.patEnv.get()
+  let emailRef = config.consoleEmailEnv.get()
+  let passwordRef = config.consolePasswordEnv.get()
   ctx.on('credentials/reference-updated' as never, ((ref: string) => {
-    if (ref === config.patEnv.get()) { auth.reset(); quota.reset(); userInfo.reset(); catalog.reset(); for (const c of shareClients.values()) c.reset() }
-    // The console password is its own credential; a new one invalidates the
-    // cached console session, not the JWT.
-    if (ref === config.consolePasswordEnv.get() || ref === config.consoleEmailEnv.get()) { tob.reset(); quota.reset() }
+    if (ref === patRef) resetPat()
+    if (ref === passwordRef || ref === emailRef) { tob.reset(); quota.reset() }
   }) as never)
-  ctx.on('loader/volatile-update' as never, (() => { auth.reset(); quota.reset(); userInfo.reset(); catalog.reset(); for (const c of shareClients.values()) c.reset() }) as never)
+  ctx.on('loader/volatile-update' as never, (() => {
+    if (patRef !== config.patEnv.get()) {
+      patRef = config.patEnv.get()
+      resetPat()
+    }
+    if (emailRef !== config.consoleEmailEnv.get() || passwordRef !== config.consolePasswordEnv.get()) {
+      emailRef = config.consoleEmailEnv.get()
+      passwordRef = config.consolePasswordEnv.get()
+      tob.reset()
+      quota.reset()
+    }
+  }) as never)
 
   // A catalog refresh at plugin start, without waiting for the first turn;
   // later visits re-ask once the list has gone stale (see TraeCatalog). A failure
@@ -838,6 +899,7 @@ export function apply(ctx: Context, config: Config): void {
               // still on disk, newest first — what "share a file" offers.
               if (url.searchParams.has('files')) {
                 const session = url.searchParams.get('files') ?? ''
+                if (!await localFilesAvailable(session, request.signal)) return unavailableFiles()
                 const kept = transcripts.get(session)
                 const paths = kept ? producedFiles(kept.turns) : []
                 const files: Record<string, unknown>[] = []
@@ -927,7 +989,9 @@ export function apply(ctx: Context, config: Config): void {
               if (typeof input.path !== 'string' || !input.path.trim()) {
                 return Response.json({ ok: false, error: 'expected { action:"artifact", path }' }, { status: 400 })
               }
-              const session = typeof input.session === 'string' && input.session ? input.session : 'files'
+              const sessionId = typeof input.session === 'string' ? input.session : ''
+              if (sessionId && !await localFilesAvailable(sessionId, request.signal)) return unavailableFiles()
+              const session = sessionId || 'files'
               let pack
               try { pack = await packArtifact(input.path.trim()) } catch (error) {
                 if (error instanceof ArtifactError) return Response.json({ ok: false, error: error.message }, { status: 400 })

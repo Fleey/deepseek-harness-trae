@@ -328,6 +328,84 @@ test('switch notice: quiet until the picked model or level moves, and only for T
 const SESSION = 'f3a9c1d2-7b44-4e55-9a66-0b1122334455'
 const UPSTREAM = 'c0ffee00-1111-5222-8333-444455556666'
 
+test('file sharing: use the live local directory, and release delivered paths with the last view', () => {
+  const components = {}
+  const effects = []
+  const plugin = loadClient({
+    createElement: (type, props, ...children) => ({ type, props, children }),
+    useEffect: fn => effects.push(fn), useLayoutEffect: () => {},
+    useRef: value => ({ current: value }), useState: value => [value, () => {}],
+  })
+  const { ctx, entry } = hostCtx({ register: (options, component) => { components[options.name] = component } })
+  plugin.apply(ctx)
+  const projections = { workingDirectoryHost: null, workingDirectory: '/worktree' }
+  const props = {
+    sessionId: SESSION, t: key => key,
+    useProjection: key => projections[key],
+    useSession: select => select({ cwd: '/original' }),
+    useSessions: select => select({ byId: { [SESSION]: { cwd: '/original' } } }),
+  }
+  const files = { presented: [{ path: './report.md', seq: 7, index: 0 }], produced: [{ path: 'notes.html' }] }
+  const tail = () => components['conversation.chat.turnTail']({ ...props, turn: { data: new Map([['deliverables', files]]) } })
+  const store = entry('deliverables.file.actions').inject().hooks.deliveredPaths
+  const action = () => components['deliverables.file.actions']({
+    ...props, actionUrl: `api/present?sessionId=${SESSION}&seq=7&index=0`,
+    useDeliveredPaths: select => select(store.getSnapshot()),
+  })
+  assert.equal(tail().children[1].children[1].children[1].props.path, '/worktree/notes.html')
+  const unmount = effects.pop()()
+  assert.equal(action().props.path, '/worktree/report.md')
+  tail()
+  const closeSplit = effects.pop()()
+  closeSplit()
+  assert.equal(action().props.path, '/worktree/report.md')
+  projections.workingDirectory = null
+  assert.equal(action().props.path, '/original/report.md')
+  projections.workingDirectory = 'D:\\work'
+  assert.equal(action().props.path, 'D:\\work\\report.md')
+  // Even an absolute path on another host may name an unrelated file here.
+  files.produced = [{ path: '/home/user/report.md' }]
+  for (const host of [undefined, { id: 'ssh', cwd: '/home/user' }]) {
+    projections.workingDirectoryHost = host
+    assert.equal(tail(), null)
+    assert.equal(action(), null)
+  }
+  unmount()
+  assert.deepEqual(store.getSnapshot(), {})
+})
+
+test('session tab: only a confirmed local session offers file sharing and requests local files', async () => {
+  const components = {}
+  const effects = []
+  const plugin = loadClient({
+    createElement: (type, props, ...children) => ({ type, props, children }),
+    useEffect: fn => effects.push(fn), useState: value => [value, () => {}],
+  })
+  const { ctx, entry } = hostCtx({ register: (options, component) => { components[options.name] = component } })
+  plugin.apply(ctx)
+  entry('conversation.input.right', 'trae-session-watch').inject(SESSION).watch(true)
+  const original = globalThis.fetch
+  const requests = []
+  globalThis.fetch = async url => { requests.push(String(url)); return Response.json({ ok: true, value: [] }) }
+  try {
+    for (const host of [undefined, { id: 'ssh', cwd: '/remote' }, null]) {
+      const view = components['conversation.view']({
+        t: key => key, sessionId: SESSION, useTraeModel: () => null,
+        useProjection: key => key === 'workingDirectoryHost' ? host : '/worktree',
+      })
+      const share = view.children[0].children.find(child => child?.type?.name === 'ShareSection')
+      effects.length = 0
+      requests.length = 0
+      const sections = share.type(share.props).children.filter(Boolean).map(child => child.props['aria-label'])
+      const cleanups = effects.map(fn => fn())
+      assert.ok(sections.includes('shareTitle'))
+      assert.equal(sections.includes('shareFilesTitle'), host === null)
+      assert.equal(requests.some(url => url.endsWith(`?files=${SESSION}`)), host === null)
+      for (const cleanup of cleanups) cleanup?.()
+    }
+  } finally { globalThis.fetch = original }
+})
+
 const SUPPORT = `312308224:2026102815494900_${UPSTREAM}.no_mid.no_mid:codex_exec.0.206.1-tob.no_sid.no_ppe.T(2026/10/28 15:49:49)`
 
 /**
@@ -1011,13 +1089,15 @@ test('settings: the card reads the model catalog from the models remote namespac
   const plugin = loadClient()
   const { ctx, entry } = hostCtx()
   const calls = []
+  const listeners = new Map()
+  ctx.remote.$on = (event, listener) => { listeners.set(event, listener); return () => listeners.delete(event) }
   ctx.remote.models = {
     catalog: async () => {
       calls.push('models.catalog')
       return {
         ok: true,
         value: {
-          groups: [{ id: 'trae', name: 'Trae', models: [{ id: 'm1', name: 'M1' }] }],
+          groups: [{ id: 'trae', name: 'Trae', models: [{ id: 'm1', name: `M${calls.length}` }] }],
           failures: [],
         },
       }
@@ -1034,4 +1114,10 @@ test('settings: the card reads the model catalog from the models remote namespac
   assert.deepEqual(calls, ['models.catalog'])
   assert.equal(status.phase, 'ready')
   assert.deepEqual(status.models, ['M1'])
+  listeners.get('llm/models-updated')('other')
+  assert.equal(calls.length, 1)
+  listeners.get('llm/models-updated')('trae')
+  await new Promise(resolve => setTimeout(resolve, 0))
+  assert.equal(calls.length, 2)
+  assert.deepEqual(card.hooks.traeCard.getSnapshot().status.models, ['M2'])
 })

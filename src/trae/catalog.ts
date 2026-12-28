@@ -202,11 +202,15 @@ export function indexRoutes(models: readonly TraeModel[], routes: readonly TraeR
   const byId = new Map<string, TraeRoute>()
   for (const route of routes) {
     const model = models.find(m => m.configName === route.configName)
-    for (const alias of [route.id, route.configName, route.key, model?.key]) {
+    for (const alias of [route.configName, route.key, model?.key]) {
       if (!alias) continue
-      byId.set(alias, route)
       byId.set(alias.toLowerCase(), route)
     }
+  }
+  // A picker id takes precedence over another model's config name or wire key.
+  for (const route of routes) {
+    byId.set(route.id, route)
+    byId.set(route.id.toLowerCase(), route)
   }
   return byId
 }
